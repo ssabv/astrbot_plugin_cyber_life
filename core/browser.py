@@ -713,6 +713,11 @@ class BrowserManager:
                         "screenshot": str(shot), "notice": notice, "state": state}
             logger.info("[cyber-life] 贴吧输入框已就绪 page=%s state=%s",
                         str(page.url)[:120], await self._tieba_state(page))
+            if target and self.settings.bool("reply_mention"):
+                author = str(target.get("author") or "").strip()
+                if author and f"@{author}" not in text:
+                    text = f"@{author} {text}"
+                    logger.info("[cyber-life] 楼中楼回复加上 @%s（正文 %s 字）", author, len(text))
             await self._fill_tieba_editor(page, editor, text)
             if not await self._editor_contains(editor, text):
                 await page.screenshot(path=str(shot), type="png")
@@ -821,6 +826,13 @@ class BrowserManager:
                 if sent_pid:
                     break
                 await page.wait_for_timeout(700)
+            if not sent_pid:
+                # 只认「请求与本次提交匹配」的成功响应，避免把旧回复或别的帖子当成这次的结果。
+                ack = await self._tieba_post_ack(captured)
+                stale = before_ids or set()
+                if ack.get("state") == "ok" and ack.get("confirmed_id") and ack["confirmed_id"] not in stale:
+                    sent_pid = ack["confirmed_id"]
+                    logger.info("[cyber-life] 页面没找到回复，但匹配的提交响应给了编号，按成功处理 pid=%s", sent_pid)
             if not sent_pid:
                 # A captcha can replace the comment DOM after a successful
                 # submit. Reloading and re-reading is safe: never click again.
@@ -2655,7 +2667,7 @@ class BrowserManager:
             nested = data.get("data") if isinstance(data.get("data"), dict) else {}
             pid = str(data.get("pid") or data.get("post_id")
                       or nested.get("pid") or nested.get("post_id") or "")
-            if str(code) == "0":
+            if str(code) == "0" or (str(code) == "" and pid.isdigit() and int(pid) > 0):
                 success = True
                 if pid.isdigit() and int(pid) > 0:
                     sent_pid = pid

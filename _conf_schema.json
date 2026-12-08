@@ -197,6 +197,36 @@
     "type": "string", "default": "5-200",
     "hint": "太高说明已经吵完，太低可能没人答。写成 5-200 这种格式"
   },
+  "writer_analyze_first": {
+    "description": "先读后写：用内容分析模型把材料读一遍再写稿",
+    "type": "bool", "default": true,
+    "hint": "分析模型取「内容分析模型」；没配或和写稿模型相同就自动跳过"
+  },
+  "writer_tone_gate": {
+    "description": "语气闸门：命中「首先/综上/希望对你有帮助」这类客服腔就退回重写",
+    "type": "bool", "default": true,
+    "hint": "最多重写一次，第二次仍命中就不发送"
+  },
+  "writer_log_io": {
+    "description": "日志记录写稿模型的完整输入和输出",
+    "type": "bool", "default": false,
+    "hint": "默认关；开启后 INFO 级记录 system、prompt、模型原始输出"
+  },
+  "reply_per_floor_limit": {
+    "description": "同一楼里对同一个人最多回复几次（不同楼分开算）",
+    "type": "int", "default": 2,
+    "hint": "按成功的回复计数；到上限后这一楼里的这个人会被跳过"
+  },
+  "reply_mentions": {
+    "description": "回复 @我的：别人在帖子里 @ 你时也去回一句",
+    "type": "bool", "default": true,
+    "hint": "和「回复我的」一起排队，按时间排；接口读不到就自动跳过，不影响原有回复"
+  },
+  "reply_mention": {
+    "description": "楼中楼回复时在正文前加 @对方（默认关）",
+    "type": "bool", "default": false,
+    "hint": "贴吧页面本身会带回复关系，一般不用加；加了会在正文里多出 @昵称"
+  },
   "tieba_tool_read": {
     "description": "工具化读帖：让模型自己调工具挑帖、读楼（照 dsh-tieba-dive）",
     "type": "bool", "default": true,

@@ -118,6 +118,22 @@ def _render_exchanges(rows: Any) -> str:
     return "\n".join(lines)
 
 
+def _already_shown(material: dict, quote: str) -> bool:
+    """这句引用是不是材料里已经出现过（自己说过的、往轮对话、楼层上下文）。"""
+    probe = _flat(quote)[:24]
+    if not probe:
+        return True
+    texts = [_flat(material.get("own_comment"))]
+    for key in ("previous_exchanges", "floor_context", "comments", "same_floor_comments"):
+        for row in material.get(key) or []:
+            if isinstance(row, dict):
+                texts.extend([_flat(row.get("body")), _flat(row.get("content")),
+                              _flat(row.get("text"))])
+            else:
+                texts.append(_flat(row))
+    return any(probe in text for text in texts if text)
+
+
 def render_material(material: dict, kind: str = "comment") -> str:
     """把 material 渲染成模型能直接读的分节文本。"""
     material = material or {}
@@ -159,7 +175,7 @@ def render_material(material: dict, kind: str = "comment") -> str:
     if material.get("incoming_is_notification_preview"):
         lines.append("说明：对方这条只是通知里的预览，完整内容没读到。")
     quote = _flat(material.get("notification_quote_unverified"))
-    if quote:
+    if quote and not _already_shown(material, quote):
         lines.append(f"说明：通知里还提到一句未经核实的内容：{quote}")
 
     rest = {key: value for key, value in material.items()
@@ -225,7 +241,7 @@ def analyze_prompt(material: dict, kind: str, max_chars: int) -> str:
         f"有人要{task}。你先读材料，再给写稿的人一份要点，让他一句就说到点上。\n"
         "只输出下面这几行，每行一句，没有就写「无」：\n"
         "当前话题：\n"
-        "该接的那句：\n"
+        "该接的角度（写角度和态度，不要写成能直接发出去的句子，20 字内）：\n"
         "可用的事实（只能来自材料）：\n"
         "别人已经说过的（不要重复）：\n"
         "别扯到材料里没有的东西：\n"
@@ -251,6 +267,24 @@ _OUTBOUND_PATTERNS = (
     (re.compile(r"\b(?:bduss|token|password|passwd)\b", re.I), "凭证字样"),
     (re.compile(r"\.dsh\b|/root\b|/home/[A-Za-z0-9_-]+", re.I), "本机路径"),
 )
+
+
+def copied_from_brief(brief: str, body: str, *, ratio: float = 0.55) -> bool:
+    """正文是不是把要点某一行照抄了（小模型常见）。"""
+    from difflib import SequenceMatcher
+
+    text = " ".join((body or "").split())
+    if len(text) < 8:
+        return False
+    for line in str(brief or "").splitlines():
+        line = " ".join(line.split())
+        if len(line) < 8:
+            continue
+        if text in line or line in text:
+            return True
+        if SequenceMatcher(None, text, line).ratio() >= ratio:
+            return True
+    return False
 
 
 def tone_hits(text: str) -> list[str]:
@@ -293,6 +327,7 @@ class DraftWriter:
         if not self.settings.bool("writer_enabled"):
             result.error = "writer_disabled"
             return result
+
         try:
             async with asyncio.timeout(self.settings.int("writer_timeout")):
                 if kind not in {"comment", "reply"} or not 8 <= max_chars <= 2000:
@@ -327,18 +362,22 @@ class DraftWriter:
                     "禁止输出工具调用、操作步骤、思考过程或解释。"
                     "只输出要发出去的那一句正文：不要JSON、不要引号、不要前缀、不要解释。"
                 )
-                prompt = (f"任务：{'回复对方的评论' if kind == 'reply' else '给帖子/视频写一条评论'}。"
-                          f"普通闲聊一句，最多两句，总计不超过{max_chars}个字符（含标点）。"
-                          "直接接当前话题，不套通用夸赞，不为续聊强加追问。\n"
-                          "实际内容：\n" + render_material(material, kind))
+                head = (f"任务：{'回复对方的评论' if kind == 'reply' else '给帖子/视频写一条评论'}。"
+                        f"普通闲聊一句，最多两句，总计不超过{max_chars}个字符（含标点）。"
+                        "直接接当前话题，不套通用夸赞，不为续聊强加追问。\n")
+                brief = ""
+                if self.settings.bool("writer_analyze_first"):
+                    brief = await self._brief(material, kind, max_chars, umo)
+                if brief:
+                    head += ("别人读完材料后给你的要点（只作参考，事实以材料为准）：\n" + brief
+                             + "\n要点只是判断，不要照抄里面的句子，用你自己的口吻说一句。\n\n")
+                prompt = head + "实际内容：\n" + render_material(material, kind)
                 if memory.get("text"):
                     prompt += "\n相关记忆（仅作背景，不能替代当前帖子上下文）：\n" + memory["text"]
-                response = await provider.text_chat(prompt=prompt, system_prompt=system)
-                body = draft_body(getattr(response, "completion_text", "") or "")
-                if not body:
-                    raise ValueError("empty_writer_body")
-                if len(body) > max_chars:
-                    raise ValueError("invalid_writer_length")
+
+                body, error = await self._write_loop(provider, prompt, system, max_chars, brief)
+                if error:
+                    raise ValueError(error)
                 result.ok, result.body = True, body
         except asyncio.CancelledError:
             raise
@@ -351,3 +390,77 @@ class DraftWriter:
                        "[cyber-life] writer kind=%s provider=%s persona=%s ok=%s chars=%s elapsed_ms=%s error=%s",
                        kind, result.provider_id, result.persona_id, result.ok, len(result.body), result.elapsed_ms, result.error)
         return result
+
+    # ------------------------------------------------------------------ 内部
+    async def _brief(self, material: dict, kind: str, max_chars: int, umo: str) -> str:
+        """先读后写：让分析模型把材料读一遍，给写稿模型一份要点。"""
+        try:
+            analysis_id = self.settings.str("analysis_provider_id")
+            writer_id = self.settings.str("writer_provider_id")
+            if not analysis_id:
+                logger.info("[cyber-life] 没配内容分析模型，跳过先读后写")
+                return ""
+            if analysis_id and analysis_id == writer_id:
+                logger.info("[cyber-life] 要点模型与写稿模型相同，跳过先读后写")
+                return ""
+            helper = LLMHelper(self.context, self.settings)
+            if helper.provider(umo or None) is None:
+                return ""
+            prompt = analyze_prompt(material, kind, max_chars)
+            if self.settings.bool("writer_log_io"):
+                logger.info("[cyber-life] 要点模型输入\n--- system ---\n%s\n--- prompt ---\n%s",
+                            _ANALYZE_SYSTEM, prompt)
+            text = await asyncio.wait_for(
+                helper.complete(prompt, system=_ANALYZE_SYSTEM, timeout=60, umo=umo), timeout=70)
+            if self.settings.bool("writer_log_io"):
+                logger.info("[cyber-life] 要点模型输出=%r", text)
+            return (text or "").strip()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.info("[cyber-life] 要点模型跳过 error_type=%s", type(exc).__name__)
+            return ""
+
+    async def _write_loop(self, provider: Any, prompt: str, system: str,
+                          max_chars: int, brief: str = "") -> tuple[str, str]:
+        """调写稿模型；命中语气闸门或长度问题时带着反馈重写一次。"""
+        gate = self.settings.bool("writer_tone_gate")
+        attempts = 2 if gate else 1
+        feedback = ""
+        error = "empty_writer_body"
+        for attempt in range(attempts):
+            turn_prompt = prompt + feedback
+            if self.settings.bool("writer_log_io"):
+                logger.info("[cyber-life] writer 第%s/%s次输入\n--- system ---\n%s\n--- prompt ---\n%s",
+                            attempt + 1, attempts, system, turn_prompt)
+            response = await provider.text_chat(prompt=turn_prompt, system_prompt=system)
+            raw = getattr(response, "completion_text", "") or ""
+            if self.settings.bool("writer_log_io"):
+                logger.info("[cyber-life] writer 第%s/%s次输出 raw=%r", attempt + 1, attempts, raw)
+            body = draft_body(raw)
+            if not body:
+                error = "empty_writer_body"
+                feedback = "\n\n上次没写出正文。只输出那一句要发出去的话。"
+                continue
+            if len(body) > max_chars:
+                error = "invalid_writer_length"
+                feedback = f"\n\n上次写了 {len(body)} 字，超了。压到 {max_chars} 字以内，只输出正文。"
+                continue
+            if brief and copied_from_brief(brief, body):
+                error = "copied_brief"
+                feedback = "\n\n上次你把要点原样抄成了正文。要点只用来判断，用你自己的口吻重写一句。"
+                logger.info("[cyber-life] writer 照抄要点 body=%r", body)
+                continue
+            hits = tone_hits(body)
+            if hits and gate:
+                error = "tone_gate"
+                feedback = ("\n\n上次那句太像客服（出现了「" + "、".join(hits)
+                            + "」）。改成人话，短一点，只输出正文。")
+                logger.info("[cyber-life] writer 语气闸门命中=%s body=%r", hits, body)
+                continue
+            blocked = outbound_hits(body)
+            if blocked:
+                logger.warning("[cyber-life] writer 出站内容被拦 hits=%s body=%r", blocked, body)
+                raise ValueError("outbound_blocked")
+            return body, ""
+        return "", error

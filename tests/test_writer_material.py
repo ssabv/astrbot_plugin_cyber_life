@@ -60,6 +60,33 @@ class MaterialRenderTests(unittest.TestCase):
         self.assertIn("其他资料", text)
         self.assertIn("weird_field：别丢", text)
 
+    def test_notification_quote_is_hidden_when_already_in_material(self):
+        text = render_material({
+            "title": "标题",
+            "own_comment": "游戏我都不太冲，纯路过喵",
+            "incoming": "你路过不回复我的",
+            "notification_quote_unverified": "游戏我都不太冲，纯路过喵",
+        }, "reply")
+        self.assertNotIn("未经核实", text)
+        self.assertIn("你自己发过的评论：游戏我都不太冲", text)
+
+    def test_notification_quote_shows_when_new(self):
+        text = render_material({
+            "title": "标题",
+            "incoming": "你路过不回复我的",
+            "notification_quote_unverified": "这句没在别处出现过",
+        }, "reply")
+        self.assertIn("未经核实", text)
+        self.assertIn("这句没在别处出现过", text)
+
+    def test_notification_quote_hidden_when_in_previous_exchanges(self):
+        text = render_material({
+            "title": "标题",
+            "previous_exchanges": [{"incoming": "在吗", "body": "游戏我都不太冲，纯路过喵"}],
+            "notification_quote_unverified": "游戏我都不太冲，纯路过喵",
+        }, "reply")
+        self.assertNotIn("未经核实", text)
+
     def test_empty_material(self):
         self.assertEqual(render_material({}), "（本轮没有提供内容）")
 

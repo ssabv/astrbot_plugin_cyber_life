@@ -200,9 +200,12 @@ class ReadAgent:
         """跑读帖循环；模型不支持工具调用时返回 (None, "")。"""
         tool_set = self.toolset()
         response = await provider.text_chat(prompt=prompt, system_prompt=system, func_tool=tool_set)
-        for _ in range(max(1, int(steps))):
+        for step in range(max(1, int(steps))):
             names = list(getattr(response, "tools_call_name", None) or [])
             if not names:
+                if step == 0:
+                    said = str(getattr(response, "completion_text", "") or "")
+                    logger.info("[cyber-life] 读帖模型没有调用工具，首轮回复=%r", said[:120])
                 break
             args = list(getattr(response, "tools_call_args", None) or [])
             ids = list(getattr(response, "tools_call_ids", None) or [])
@@ -210,6 +213,8 @@ class ReadAgent:
             for index, name in enumerate(names):
                 call_args = args[index] if index < len(args) else {}
                 call_id = ids[index] if index < len(ids) else f"call_{index}"
+                logger.info("[cyber-life] 读帖工具调用 name=%s args=%s", name,
+                            json.dumps(call_args, ensure_ascii=False)[:160] if isinstance(call_args, dict) else call_args)
                 result = await self.dispatch(str(name), call_args if isinstance(call_args, dict) else {})
                 blocks.append((str(call_id), str(name), call_args if isinstance(call_args, dict) else {}, result))
             if self.picked:

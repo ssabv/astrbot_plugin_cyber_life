@@ -482,6 +482,27 @@ class TiebaSession:
         except (ValueError, UnicodeError):
             raise TiebaActionError("贴吧消息接口格式无法识别，本次不发送") from None
 
+    async def mentions(self) -> list[dict]:
+        """读「@我的」：别人在帖子里 @ 你，不是回复你的帖子。"""
+        common = pb_int(1, 2) + pb_str(2, "22.12.1.0") + pb_str(10, self.bduss)
+        payload = pb_bytes(1, pb_str(1, "1") + pb_bytes(3, common))
+        last_error = None
+        for path in ("/c/u/feed/mentionme?cmd=303008", "/c/u/feed/atme?cmd=303008"):
+            try:
+                raw = await self._request(
+                    f"https://tiebac.baidu.com{path}&format=protobuf", multipart=payload)
+            except TiebaActionError as exc:
+                last_error = exc
+                continue
+            try:
+                return parse_inbox(raw)
+            except (ValueError, UnicodeError) as exc:
+                last_error = exc
+                continue
+        if last_error is not None:
+            raise TiebaActionError("贴吧 @ 提及接口不可用") from None
+        return []
+
     async def floor_comments(self, tid: str, parent_pid: str, *, limit: int = 8) -> list[dict]:
         """Read one floor's sub-comments; the caller decides how much context to use."""
         if not positive(tid) or not positive(parent_pid):
@@ -569,6 +590,47 @@ class TiebaSession:
                 "author_id": str(thread.get("author_id") or main.get("author_id") or ""),
                 "reply_num": str(thread.get("reply_num") or len(posts) or ""), "posts": posts,
                 "url": "https://tieba.baidu.com/p/" + tid}
+
+    async def verify_reply(self, thread: dict, body: str, uid: str, *,
+                           target: dict | None = None, pid_hint: str = "") -> str:
+        """用接口回查这条回复是否已经发出，返回匹配到的 pid；找不到返回空串。
+
+        比浏览器确认可靠：楼中楼在页面上默认折叠，接口能直接读到。
+        """
+        tid = str((thread or {}).get("tid") or "")
+        if not positive(tid):
+            return ""
+        want = " ".join(str(body or "").split())
+        want = want[:30]
+
+        def match(rows) -> str:
+            for row in rows or []:
+                pid = str(row.get("pid") or "")
+                if pid_hint and pid == pid_hint:
+                    return pid
+                if not pid or not want:
+                    continue
+                if str(row.get("author_id") or "") != str(uid):
+                    continue
+                content = " ".join(str(row.get("content") or "").split())
+                if want in content or content[:30] in want:
+                    return pid
+            return ""
+
+        parent = str((target or {}).get("parent_pid") or "")
+        if positive(parent):
+            try:
+                rows = await self.floor_comments(tid, parent, limit=20)
+            except Exception:  # noqa: BLE001
+                rows = []
+            found = match(rows)
+            if found:
+                return found
+        try:
+            fresh = await self.thread(tid)
+        except Exception:  # noqa: BLE001
+            return ""
+        return match(fresh.get("posts"))
 
     async def submit(self, thread: dict, body: str, uid: str, allowed: list[str], target: dict | None = None, *, pre_send=None) -> str:
         if not forum_allowed(thread.get("forum", ""), allowed) or not all(positive(thread.get(key)) for key in ("tid", "fid")):

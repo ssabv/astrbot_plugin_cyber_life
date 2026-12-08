@@ -135,8 +135,22 @@ class ManualActions:
             raise ValueError("请保持原账号登录后核对")
         self.engine._busy = True
         try:
-            confirmed = await self.engine.browser.confirm_tieba_sent(
-                account.name, job["thread"]["url"], job["body"], pid, job["uid"], job.get("target"))
+            confirmed = False
+            # 先走接口：楼中楼在页面上默认折叠，浏览器确认经常找不到。
+            try:
+                async with TiebaSession(self.engine.browser, account.name) as session:
+                    uid = await session.identity()
+                    found = await session.verify_reply(job["thread"], job["body"], uid,
+                                                       target=job.get("target"), pid_hint=pid)
+                if found:
+                    pid = found
+                    confirmed = True
+                    logger.info("[cyber-life] 接口回查确认回复存在 pid=%s", found)
+            except Exception as exc:  # noqa: BLE001
+                logger.info("[cyber-life] 接口回查异常 error_type=%s", type(exc).__name__)
+            if not confirmed:
+                confirmed = await self.engine.browser.confirm_tieba_sent(
+                    account.name, job["thread"]["url"], job["body"], pid, job["uid"], job.get("target"))
             if not confirmed:
                 return {"confirmed": False, "message": "未找到账号、正文和编号匹配的回复，保留原记录"}
             job.update(state="done", ok=True, verified=True, sent_pid=pid, stage="结束",
@@ -190,6 +204,36 @@ class ManualActions:
 
     def key(self, uid, kind, tid, pid=""):
         return f"tieba:{uid}:{kind}:{tid}:{pid}"
+
+    def floor_reply_count(self, uid, tid, parent_pid, author_id) -> int:
+        """同一楼里已经回过这个人几次（只看成功的回复，不同楼分开算）。"""
+        count = 0
+        for job in self.jobs.values():
+            if job.get("kind") != "reply" or not job.get("ok"):
+                continue
+            if str(job.get("uid") or "") != str(uid):
+                continue
+            if str((job.get("thread") or {}).get("tid") or "") != str(tid):
+                continue
+            target = job.get("target") or {}
+            if str(target.get("parent_pid") or "") != str(parent_pid):
+                continue
+            if str(target.get("author_id") or "") != str(author_id):
+                continue
+            count += 1
+        return count
+
+    def floor_reply_allowed(self, uid, tid, target: dict) -> tuple[bool, str]:
+        limit = max(1, self.engine.settings.int("reply_per_floor_limit") or 2)
+        parent = str((target or {}).get("parent_pid") or "")
+        author_id = str((target or {}).get("author_id") or "")
+        if not positive(parent) or not positive(author_id):
+            return True, ""
+        used = self.floor_reply_count(uid, tid, parent, author_id)
+        if used >= limit:
+            name = str((target or {}).get("author") or author_id)
+            return False, f"这一楼里已经回过 {name} {used} 次，到上限（{limit} 次）"
+        return True, ""
 
     def own_records(self, uid, tid):
         return [job for job in self.jobs.values() if job.get("ok") and job.get("uid") == uid
@@ -264,7 +308,12 @@ class ManualActions:
             return None
         provider = self._read_provider()
         if provider is None or not callable(getattr(provider, "text_chat", None)):
+            logger.warning("[cyber-life] 工具化读帖跳过：读帖模型不可用 "
+                           "analysis_provider_id=%r（没配或 id 对不上）",
+                           self.engine.settings.str("analysis_provider_id"))
             return None
+        logger.info("[cyber-life] 工具化读帖使用模型 provider=%s 支持工具=%s",
+                    self._provider_label(provider), self._provider_tools(provider))
         commented = {event.get("url", "").partition("/p/")[2].split("?")[0].rstrip("/")
                      for event in self.engine.history
                      if event.get("kind") == "comment" and event.get("platform") == "tieba"}
@@ -308,6 +357,25 @@ class ManualActions:
                 "material": {"platform": "tieba", "title": thread["title"],
                              "content": thread.get("body", ""), "image_summary": image_summary,
                              "comments": comments}}
+
+    @staticmethod
+    def _provider_label(provider) -> str:
+        try:
+            meta = provider.meta()
+            return str(getattr(meta, "id", "") or getattr(meta, "model", "") or "unknown")
+        except Exception:  # noqa: BLE001
+            return type(provider).__name__
+
+    @staticmethod
+    def _provider_tools(provider) -> str:
+        try:
+            caps = getattr(provider, "provider_config", {}) or {}
+            caps = caps.get("modalities") or caps.get("capability_type") or []
+            if isinstance(caps, str):
+                caps = [caps]
+            return "是" if "tool_use" in list(caps) else f"未知/否({caps})"
+        except Exception:  # noqa: BLE001
+            return "未知"
 
     def _read_provider(self):
         llm = getattr(self.engine, "llm", None)
@@ -496,7 +564,19 @@ class ManualActions:
                         "skipped_reasons": skipped}
             return {"skip": "没有找到允许范围内尚未评论的合适帖子", "skipped_reasons": skipped}
         inbox = await session.inbox()
-        for item in sorted(inbox, key=lambda row: row["created_at"], reverse=True):
+        mentions: list[dict] = []
+        if self.engine.settings.bool("reply_mentions"):
+            reader = getattr(session, "mentions", None)
+            if callable(reader):
+                try:
+                    mentions = await reader()
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("[cyber-life] @提及读取失败 error_type=%s", type(exc).__name__)
+                for row in mentions:
+                    row["from_mention"] = True
+                if mentions:
+                    logger.info("[cyber-life] @提及 %s 条，和回复一起排", len(mentions))
+        for item in sorted(inbox + mentions, key=lambda row: row["created_at"], reverse=True):
             tid, pid = item["tid"], item["pid"]
             key = self.key(uid, kind, tid, pid)
             if key in self.targets or item["author_id"] == uid or not forum_allowed(item["forum"], allowed):
@@ -505,11 +585,18 @@ class ManualActions:
                 continue
             if not 0 <= time.time() - item["created_at"] <= 7 * 86400:
                 continue
+            if not self.floor_reply_allowed(uid, tid, {"parent_pid": item.get("quote_pid") or item.get("pid"),
+                                                       "author_id": item.get("author_id"),
+                                                       "author": item.get("author")})[0]:
+                skipped.append(f"这一楼里已经回过 {item.get('author')} 到上限")
+                continue
             records = self.own_records(uid, tid)
             thread, own, known, parent = await self._reply_thread_with_context(session, item, records, uid)
             if not forum_allowed(thread["forum"], allowed) or not thread["title"]:
                 continue
-            if item["quote_user_id"] != uid and item["thread_author_id"] != uid and not own and not known:
+            if (not item.get("from_mention")
+                    and item["quote_user_id"] != uid and item["thread_author_id"] != uid
+                    and not own and not known):
                 skipped.append("无法核对消息是否回复本账号")
                 continue
             if item["is_floor"] and not positive(parent):
@@ -595,7 +682,9 @@ class ManualActions:
                     job.update(state="skipped", message=selection["skip"], skipped_reasons=selection.get("skipped_reasons", []))
                     return
                 thread_info = {key: selection["thread"][key] for key in ("tid", "fid", "forum", "title", "body", "url")}
-                job.update(thread=thread_info, target=selection.get("target"), incoming=selection.get("incoming", {}), seen_key=selection.get("seen_key", ""),
+                job.update(thread=thread_info, target=selection.get("target"), incoming=selection.get("incoming", {}),
+                           seen_key=selection.get("seen_key", ""),
+                           from_mention=bool((selection.get("incoming") or {}).get("from_mention")),
                            stage="Gemini 写稿", message="已选定一条，正在写稿")
                 self.save()
                 limit = min(400, max(8, self.engine.settings.int("comment_max_chars" if job["kind"] == "comment" else "reply_max_chars")))
@@ -622,6 +711,11 @@ class ManualActions:
                             or not forum_allowed(selection["thread"]["forum"], self.scope())):
                         raise TiebaActionError("账号或允许的贴吧已变化，本次未发送")
                 pre_send()
+                if job["kind"] == "reply" and selection.get("target"):
+                    allowed, why = self.floor_reply_allowed(uid, selection["thread"]["tid"], selection["target"])
+                    if not allowed:
+                        job.update(state="skipped", message=why + "，本次未发送")
+                        return
                 # Write through the real Tieba page.  The mobile protobuf write
                 # path returns a type=6 challenge that must be replayed as a
                 # token; this browser path solves the same captcha in place and
@@ -641,18 +735,33 @@ class ManualActions:
                     if outcome.get("network"):
                         job["network"] = outcome["network"]
                         self.save()
-                    message = str(outcome.get("message") or "浏览器发送未完成")
-                    if outcome.get("verification_required"):
-                        raise TiebaActionError(
-                            message,
-                            uncertain=bool(outcome.get("uncertain")),
-                            verification_required=True,
-                            verification={"url": selection["thread"]["url"], "type": "browser",
-                                          "message": message},
-                        )
-                    raise TiebaActionError(message, uncertain=bool(outcome.get("uncertain")))
+                    # 页面确认失败时先用接口回查：楼中楼在页面上折叠，接口能直接读到。
+                    verified_pid = ""
+                    try:
+                        verified_pid = await session.verify_reply(
+                            selection["thread"], result.body, uid, target=selection.get("target"))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.info("[cyber-life] 接口回查失败 error_type=%s", type(exc).__name__)
+                    if verified_pid:
+                        logger.info("[cyber-life] 接口回查确认已经发出 pid=%s，按成功处理", verified_pid)
+                        outcome = {"ok": True, "id": verified_pid,
+                                   "ack": outcome.get("ack") or {}, "confirmed_by": "api"}
+                    else:
+                        message = str(outcome.get("message") or "浏览器发送未完成")
+                        if outcome.get("verification_required"):
+                            raise TiebaActionError(
+                                message,
+                                uncertain=bool(outcome.get("uncertain")),
+                                verification_required=True,
+                                verification={"url": selection["thread"]["url"], "type": "browser",
+                                              "message": message},
+                            )
+                        raise TiebaActionError(message, uncertain=bool(outcome.get("uncertain")))
                 pid = str(outcome.get("id") or "")
-                job.update(state="done", ok=True, sent_pid=pid, message="评论成功" if job["kind"] == "comment" else "回复成功",
+                confirmed_by = str(outcome.get("confirmed_by") or "")
+                job.update(state="done", ok=True, sent_pid=pid, confirmed_by=confirmed_by,
+                           message=("评论成功" if job["kind"] == "comment" else "回复成功")
+                           + ("（接口回查确认）" if confirmed_by == "api" else ""),
                            verified=bool(outcome.get("ok")), submission_ack=outcome.get("ack", {}),
                            sent_at=now_tz(self.engine.settings.str("timezone")).isoformat(timespec="seconds"))
                 self.save()
