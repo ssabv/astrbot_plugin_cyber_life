@@ -26,6 +26,11 @@ DEFAULTS: dict[str, Any] = {
     "writer_timeout": 180,
     "writer_livingmemory_enabled": True,
     "writer_memory_timeout": 15,
+    "tieba_read_per_round": 5,
+    "tieba_reply_range": "5-200",
+    "tieba_judge_first": True,
+    "tieba_tool_read": True,
+    "tieba_tool_steps": 6,
     "analysis_provider_id": "",
     "vision_provider_id": "",
     # master switches

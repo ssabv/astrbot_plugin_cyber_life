@@ -187,6 +187,30 @@
     "default": [],
     "hint": "填写吧名，例如大肥鱼。多个吧名用逗号或换行分隔；留空浏览首页。填写后只浏览这些吧，评论前核对所属吧"
   },
+  "tieba_read_per_round": {
+    "description": "每轮最多读几个楼（读完再判断，不够就不写）",
+    "type": "int", "default": 5,
+    "hint": "照 dsh-tieba-dive 的做法：先筛帖，再整页读楼，读完让分析模型判断值不值得回"
+  },
+  "tieba_reply_range": {
+    "description": "优先读回复数在这个区间的帖子",
+    "type": "string", "default": "5-200",
+    "hint": "太高说明已经吵完，太低可能没人答。写成 5-200 这种格式"
+  },
+  "tieba_tool_read": {
+    "description": "工具化读帖：让模型自己调工具挑帖、读楼（照 dsh-tieba-dive）",
+    "type": "bool", "default": true,
+    "hint": "写稿模型或分析模型不支持工具调用时会自动回落成代码读帖"
+  },
+  "tieba_tool_steps": {
+    "description": "工具化读帖最多几轮工具调用",
+    "type": "int", "default": 6
+  },
+  "tieba_judge_first": {
+    "description": "读完再判断：分析模型说不值得回就换下一个帖子",
+    "type": "bool", "default": true,
+    "hint": "关掉则按挑帖顺序直接写，不额外调用分析模型"
+  },
   "video_min_frames": {
     "description": "视频最少截图张数",
     "type": "int",

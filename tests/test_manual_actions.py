@@ -104,7 +104,7 @@ class ManualActionsTests(unittest.IsolatedAsyncioTestCase):
         self.engine.history.append({"kind": "comment", "platform": "tieba", "url": "https://tieba.baidu.com/p/999"})
         selected = await self.actions.prepare(self.session, "comment", "42")
         self.assertEqual((selected["thread"]["tid"], selected["created_at"]), ("123", 100))
-        self.assertEqual(selected["selection_order"], "created_at_desc")
+        self.assertEqual(selected["selection_order"], "reply_range_then_created_desc")
         self.session.thread.assert_awaited_once_with("123")
         self.session.latest_threads.assert_awaited_once_with(["大肥鱼"])
         self.writer.draft.assert_not_awaited()
@@ -295,7 +295,8 @@ class TiebaProtocolTests(unittest.IsolatedAsyncioTestCase):
         session.api = AsyncMock(side_effect=[{"data": {"thread_list": [{"id": "1", "create_time": 100}]}},
                                              {"thread_list": [{"id": "2", "create_time": 200}]}])
         rows = await session.latest_threads(["大肥鱼", "另一个吧"], limit=1)
-        self.assertEqual(rows, [{"tid": "2", "created_at": 200, "forum": "另一个吧"}])
+        self.assertEqual(rows, [{"tid": "2", "created_at": 200, "forum": "另一个吧",
+                                  "title": "", "reply_num": 0}])
         session.api = AsyncMock(return_value={"thread_list": "invalid"})
         with self.assertRaises(TiebaActionError):
             await session.latest_threads(["大肥鱼"])

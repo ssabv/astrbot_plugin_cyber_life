@@ -13,6 +13,11 @@ from .activity import UNSAFE_COMMENT_WORDS
 from .tieba_actions import TiebaActionError, TiebaSession, positive
 from .tieba_scope import forum_allowed, normalize_forums
 from .util import atomic_write_json, now_tz, read_json, shorten
+from .writer import render_material
+
+
+from .tieba_read import floor_material, reply_range, water_title  # noqa: F401  (测试从这里取)
+from .tieba_tools import READ_SYSTEM, ReadAgent, read_prompt, tools_available
 
 
 class ManualActionBusy(RuntimeError):
@@ -252,6 +257,97 @@ class ManualActions:
                 break
         return result
 
+    async def _tool_read(self, session, uid, allowed):
+        """工具化读帖：模型自己调 tieba_list / tieba_thread / tieba_pick。"""
+        if not tools_available():
+            logger.info("[cyber-life] 当前 AstrBot 版本没有工具调用接口，跳过工具化读帖")
+            return None
+        provider = self._read_provider()
+        if provider is None or not callable(getattr(provider, "text_chat", None)):
+            return None
+        commented = {event.get("url", "").partition("/p/")[2].split("?")[0].rstrip("/")
+                     for event in self.engine.history
+                     if event.get("kind") == "comment" and event.get("platform") == "tieba"}
+        max_threads = max(1, min(self.engine.settings.int("tieba_read_per_round") or 5, 10))
+        agent = ReadAgent(session, allowed=allowed, max_threads=max_threads,
+                          reply_range_text=self.engine.settings.str("tieba_reply_range"))
+        steps = max(1, min(self.engine.settings.int("tieba_tool_steps") or 6, 12))
+        prompt = read_prompt(max_threads, sorted(tid for tid in commented if tid))
+        try:
+            picked, _ = await asyncio.wait_for(
+                agent.run(provider, prompt, READ_SYSTEM, steps=steps),
+                timeout=max(30, self.engine.settings.int("writer_timeout") or 180))
+        except Exception as exc:  # noqa: BLE001
+            logger.info("[cyber-life] 工具化读帖失败 error_type=%s", type(exc).__name__)
+            return None
+        if not picked:
+            return None
+        tid = str(picked.get("tid") or "")
+        thread = agent.threads.get(tid)
+        if not thread:
+            return None
+        if tid in commented or not positive(tid):
+            logger.info("[cyber-life] 工具化读帖选中的帖子不合法 tid=%s", tid)
+            return None
+        if not forum_allowed(thread.get("forum", ""), allowed) or thread.get("author_id") == uid:
+            return None
+        if not thread.get("title") or water_title(thread.get("title", "")):
+            return None
+        if any(word in thread["title"] + thread.get("body", "") for word in UNSAFE_COMMENT_WORDS):
+            return None
+        comments = floor_material(thread)
+        image_summary = await self._image_summary(
+            title=thread["title"], body=thread.get("body", ""), images=thread.get("images") or [])
+        seen_key = "tieba:" + hashlib.sha1(str(thread.get("url", "")).encode("utf-8")).hexdigest()[:16]
+        logger.info("[cyber-life] 工具化读帖选中 tid=%s 读过 %s 个楼 reason=%s",
+                    tid, len(agent.threads), picked.get("reason", ""))
+        return {"key": self.key(uid, "comment", tid), "thread": thread, "target": None,
+                "seen_key": seen_key, "selection_order": "tool_read",
+                "created_at": int(thread.get("created_at") or 0),
+                "read_focus": picked.get("focus", ""),
+                "material": {"platform": "tieba", "title": thread["title"],
+                             "content": thread.get("body", ""), "image_summary": image_summary,
+                             "comments": comments}}
+
+    def _read_provider(self):
+        llm = getattr(self.engine, "llm", None)
+        if llm is None:
+            return None
+        try:
+            return llm.provider()
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _judge_comment(self, thread: dict, comments: list[dict]) -> dict:
+        """读完再判断：这个帖子值不值得回一条。模型不可用时按值得处理。"""
+        llm = getattr(self.engine, "llm", None)
+        if llm is None or not getattr(llm, "available", False):
+            return {"worth": True}
+        material = {"platform": "tieba", "title": thread.get("title", ""),
+                    "content": thread.get("body", ""), "comments": comments}
+        prompt = (
+            "读这个帖子，判断值不值得回一条评论。只输出三行，不要解释：\n"
+            "值得：是 或 否\n"
+            "话题：一句话\n"
+            "理由：一句话\n\n"
+            "值得回的标准：有具体话题可以接一句；已经有人答清楚的不算；"
+            "只有「顶/插眼」这类水楼的帖子不算。\n\n"
+            "材料：\n" + render_material(material, "comment")
+        )
+        try:
+            text = await asyncio.wait_for(
+                llm.complete(prompt, system="你只判断值不值得回，不写回复。", timeout=45), timeout=50)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("[cyber-life] 读帖判断跳过 error_type=%s", type(exc).__name__)
+            return {"worth": True}
+        if not text:
+            return {"worth": True}
+        reason = ""
+        match = re.search(r"理由\s*[:：]\s*(.+)", text)
+        if match:
+            reason = match.group(1).strip().splitlines()[0][:80]
+        return {"worth": not re.search(r"值得\s*[:：]\s*否", text), "reason": reason}
+
     async def _image_summary(self, *, title: str, body: str, images) -> str:
         analyzer = getattr(self.engine, "analyzer", None)
         if not images or not analyzer or not hasattr(analyzer, "analyze_images"):
@@ -350,8 +446,25 @@ class ManualActions:
         allowed = self.scope()
         skipped = []
         if kind == "comment":
+            if self.engine.settings.bool("tieba_tool_read"):
+                picked = await self._tool_read(session, uid, allowed)
+                if picked:
+                    return picked
+                logger.info("[cyber-life] 工具化读帖没选出帖子，回落代码读帖")
             posts = await session.latest_threads(allowed)
-            for post in posts:
+            low, high = reply_range(self.engine.settings.str("tieba_reply_range"))
+            per_round = max(1, min(self.engine.settings.int("tieba_read_per_round") or 5, 10))
+            # 先按规则排：水帖剔除；回复数落在区间内的优先，其次按发帖时间新到旧。
+            ordered = [post for post in posts if not water_title(post.get("title", ""))]
+            ordered.sort(key=lambda post: (
+                not (low <= int(post.get("reply_num") or 0) <= high),
+                -int(post.get("created_at") or 0),
+            ))
+            read = 0
+            for post in ordered:
+                if read >= per_round:
+                    skipped.append(f"本轮已读 {read} 个楼，到上限")
+                    break
                 tid = post["tid"]
                 key = self.key(uid, kind, tid)
                 already_commented = any(event.get("kind") == "comment" and event.get("platform") == "tieba"
@@ -360,22 +473,28 @@ class ManualActions:
                 if not positive(tid) or key in self.targets or already_commented:
                     continue
                 thread = await session.thread(tid)
+                read += 1
                 if not forum_allowed(thread["forum"], allowed) or thread["author_id"] == uid:
                     continue
                 content = thread["title"] + thread["body"]
                 if not thread["title"] or any(word in content for word in UNSAFE_COMMENT_WORDS):
                     continue
+                comments = floor_material(thread)
+                if self.engine.settings.bool("tieba_judge_first"):
+                    verdict = await self._judge_comment(thread, comments)
+                    if not verdict.get("worth"):
+                        skipped.append(f"读完判断不值得回：{verdict.get('reason') or '没内容可接'}")
+                        continue
                 image_summary = await self._image_summary(
                     title=thread["title"], body=thread["body"], images=thread.get("images") or [])
                 seen_key = "tieba:" + hashlib.sha1(thread["url"].encode("utf-8")).hexdigest()[:16]
-                comments = [{"author": row.get("author", ""), "content": row.get("content", "")}
-                            for row in thread["posts"][1:6]]
                 return {"key": key, "thread": thread, "target": None, "seen_key": seen_key,
-                        "selection_order": "created_at_desc", "created_at": post["created_at"],
+                        "selection_order": "reply_range_then_created_desc", "created_at": post["created_at"],
                         "material": {"platform": "tieba", "title": thread["title"], "content": thread["body"],
                                      "image_summary": image_summary,
-                                     "comments": comments}}
-            return {"skip": "没有找到允许范围内尚未评论的合适帖子"}
+                                     "comments": comments},
+                        "skipped_reasons": skipped}
+            return {"skip": "没有找到允许范围内尚未评论的合适帖子", "skipped_reasons": skipped}
         inbox = await session.inbox()
         for item in sorted(inbox, key=lambda row: row["created_at"], reverse=True):
             tid, pid = item["tid"], item["pid"]

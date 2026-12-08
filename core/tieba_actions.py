@@ -521,7 +521,12 @@ class TiebaSession:
                     continue
                 if not positive(tid) or not 0 < published <= time.time() + 300:
                     continue
-                candidates[tid] = {"tid": tid, "created_at": published, "forum": name}
+                try:
+                    replies = int(row.get("reply_num") or row.get("replyNum") or 0)
+                except (TypeError, ValueError):
+                    replies = 0
+                candidates[tid] = {"tid": tid, "created_at": published, "forum": name,
+                                   "title": str(row.get("title") or ""), "reply_num": replies}
         return sorted(candidates.values(), key=lambda row: (row["created_at"], int(row["tid"])),
                       reverse=True)[:max(1, min(limit, 30))]
 
