@@ -239,13 +239,11 @@ def analyze_prompt(material: dict, kind: str, max_chars: int) -> str:
     task = "回复对方刚发的那条评论" if kind == "reply" else "给这个帖子写一条评论"
     return (
         f"有人要{task}。你先读材料，再给写稿的人一份要点，让他一句就说到点上。\n"
+        "只写事实，不要给写作方向、不要提该怎么回、不要建议角度或态度。\n"
         "只输出下面这几行，每行一句，没有就写「无」：\n"
         "当前话题：\n"
-        "该接的角度（写角度和态度，不要写成能直接发出去的句子，20 字内）：\n"
-        "可用的事实（只能来自材料）：\n"
-        "别人已经说过的（不要重复）：\n"
-        "别扯到材料里没有的东西：\n"
-        f"篇幅：最多 {max_chars} 字，一两句就够\n\n"
+        "可用的事实（只来自材料）：\n"
+        "楼里已经出现的说法（原话）：\n\n"
         "材料：\n" + render_material(material, kind)
     )
 
@@ -364,7 +362,8 @@ class DraftWriter:
                 )
                 head = (f"任务：{'回复对方的评论' if kind == 'reply' else '给帖子/视频写一条评论'}。"
                         f"普通闲聊一句，最多两句，总计不超过{max_chars}个字符（含标点）。"
-                        "直接接当前话题，不套通用夸赞，不为续聊强加追问。\n")
+                        "直接接当前话题，不套通用夸赞，不为续聊强加追问。"
+                        "楼里别人已经说过的不重复；材料里没有的东西不编。\n")
                 brief = ""
                 if self.settings.bool("writer_analyze_first"):
                     brief = await self._brief(material, kind, max_chars, umo)

@@ -24,7 +24,7 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
         self.writer_provider = SimpleNamespace(meta=lambda: SimpleNamespace(id="mai"),
                                                text_chat=AsyncMock(return_value=text("想学拍月亮喵")))
         self.analyzer = SimpleNamespace(meta=lambda: SimpleNamespace(id="deepseek"),
-                                        text_chat=AsyncMock(return_value=text("当前话题：拍月亮\n该接的那句：长焦")))
+                                        text_chat=AsyncMock(return_value=text("当前话题：拍月亮\n可用的事实（只来自材料）：长焦")))
         self.persona = {"name": "喵喵", "prompt": "你叫喵喵。", "begin_dialogs": None}
         self.context = SimpleNamespace(
             get_provider_by_id=Mock(side_effect=lambda pid: self.analyzer if pid == "deepseek" else self.writer_provider),
@@ -86,7 +86,7 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
         self.analyzer.text_chat.assert_awaited()
         prompt = self.writer_provider.text_chat.await_args.kwargs["prompt"]
         self.assertIn("别人读完材料后给你的要点", prompt)
-        self.assertIn("该接的那句：长焦", prompt)
+        self.assertIn("可用的事实（只来自材料）：长焦", prompt)
 
     async def test_brief_skipped_without_analysis_model(self):
         await self.draft()
@@ -142,7 +142,7 @@ class BriefCopyTests(unittest.IsolatedAsyncioTestCase):
         self.writer_provider = SimpleNamespace(meta=lambda: SimpleNamespace(id="mai"),
                                                text_chat=AsyncMock(return_value=text("长焦够用喵")))
         self.brief = ("当前话题：3000 元预算挑拍月亮的手机\n"
-                      "该接的角度（写角度和态度，不要写成能直接发出去的句子，20 字内）：这个价位能不能拍月亮，关键看有没有潜望式长焦")
+                      "可用的事实（只来自材料）：预算 3000 元；主要需求是拍夜景和月亮")
         self.analyzer = SimpleNamespace(meta=lambda: SimpleNamespace(id="deepseek"),
                                         text_chat=AsyncMock(return_value=text(self.brief)))
         persona = {"name": "喵喵", "prompt": "你叫喵喵。", "begin_dialogs": None}
@@ -164,14 +164,14 @@ class BriefCopyTests(unittest.IsolatedAsyncioTestCase):
         return await self.writer.draft(kind="comment", material=self.material, max_chars=80)
 
     def test_detects_verbatim_copy(self):
-        self.assertTrue(self.copied(self.brief, "这个价位能不能拍月亮，关键看有没有潜望式长焦"))
+        self.assertTrue(self.copied(self.brief, "预算 3000 元；主要需求是拍夜景和月亮"))
 
     def test_allows_own_wording(self):
         self.assertFalse(self.copied(self.brief, "长焦够用喵"))
 
     async def test_copy_is_rewritten_once(self):
         self.writer_provider.text_chat.side_effect = [
-            text("这个价位能不能拍月亮，关键看有没有潜望式长焦"),
+            text("预算 3000 元；主要需求是拍夜景和月亮"),
             text("三千块还想拍月亮喵"),
         ]
         result = await self.draft()
@@ -180,7 +180,7 @@ class BriefCopyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writer_provider.text_chat.await_count, 2)
 
     async def test_copy_twice_is_rejected(self):
-        self.writer_provider.text_chat.return_value = text("这个价位能不能拍月亮，关键看有没有潜望式长焦")
+        self.writer_provider.text_chat.return_value = text("预算 3000 元；主要需求是拍夜景和月亮")
         result = await self.draft()
         self.assertEqual(result.error, "copied_brief")
         self.assertEqual(result.body, "")
@@ -189,3 +189,23 @@ class BriefCopyTests(unittest.IsolatedAsyncioTestCase):
         await self.draft()
         prompt = self.writer_provider.text_chat.await_args.kwargs["prompt"]
         self.assertIn("不要照抄里面的句子", prompt)
+
+
+class BriefPromptTests(unittest.TestCase):
+    def setUp(self):
+        from core.writer import analyze_prompt
+        self.prompt = analyze_prompt({"platform": "tieba", "title": "标题", "content": "正文"}, "reply", 60)
+
+    def test_only_facts_are_requested(self):
+        self.assertIn("只写事实", self.prompt)
+        self.assertIn("当前话题：", self.prompt)
+        self.assertIn("可用的事实（只来自材料）：", self.prompt)
+        self.assertIn("楼里已经出现的说法（原话）：", self.prompt)
+
+    def test_writing_directions_are_gone(self):
+        for gone in ("该接的角度", "该接的那句", "别扯到", "篇幅", "不要重复"):
+            self.assertNotIn(gone, self.prompt)
+
+    def test_material_is_included(self):
+        self.assertIn("标题：标题", self.prompt)
+        self.assertIn("帖子正文：正文", self.prompt)
