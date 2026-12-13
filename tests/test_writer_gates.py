@@ -88,6 +88,24 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("别人读完材料后给你的要点", prompt)
         self.assertIn("可用的事实（只来自材料）：长焦", prompt)
 
+    async def test_reply_target_last_in_analysis_draft_and_retry(self):
+        self.settings.update({"analysis_provider_id": "deepseek"})
+        self.writer_provider.text_chat.side_effect = [text("首先，这是长焦"), text("大概够用")]
+        material = dict(self.material, post_author="小鱼（你自己）", incoming_author="小猫",
+                        incoming="这张用几倍？", previous_exchanges=[{"body": "旧回复"}],
+                        image_summary="月亮", incoming_image_summary="镜头")
+        with patch("core.writer.recall_memory", AsyncMock(return_value={"text": "旧记忆"})):
+            result = await self.writer.draft(kind="reply", material=material, max_chars=80)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.writer_provider.text_chat.await_count, 2)
+        for call in [self.analyzer.text_chat.await_args, *self.writer_provider.text_chat.await_args_list]:
+            prompt = call.kwargs["prompt"]
+            self.assertLess(prompt.index("旧回复"), prompt.index("【主帖背景】"))
+            self.assertLess(prompt.index("帖子作者：小鱼（你自己）"), prompt.index("评论者：小猫"))
+            self.assertTrue(prompt.endswith("对方刚回复你的：这张用几倍？"))
+        self.assertLess(prompt.index("旧记忆"), prompt.index("【主帖背景】"))
+        self.assertIn("太像客服", prompt)
+
     async def test_brief_skipped_without_analysis_model(self):
         await self.draft()
         self.analyzer.text_chat.assert_not_awaited()
@@ -108,6 +126,7 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------------------------------------------------------------- 日志
     async def test_log_has_full_prompt_and_raw_output(self):
+        self.settings.update({"writer_log_io": True})
         with patch("core.writer.logger") as fake_logger:
             await self.draft()
         calls = [str(call) for call in fake_logger.info.call_args_list]

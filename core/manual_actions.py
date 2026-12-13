@@ -20,6 +20,21 @@ from .tieba_read import floor_material, reply_range, water_title  # noqa: F401  
 from .tieba_tools import READ_SYSTEM, ReadAgent, read_prompt, tools_available
 
 
+def _thread_author(thread: dict, uid: str, item: dict | None = None) -> str:
+    """优先使用一楼资料，只有有效 UID 能确认自己或对方是楼主。"""
+    item = item or {}
+    first = next((row for row in thread.get("posts", []) if str(row.get("floor")) == "1"), {})
+    owner = next((str(value) for value in (first.get("author_id"), thread.get("author_id"),
+                                         item.get("thread_author_id")) if positive(value)), "")
+    name = str(first.get("author") or "").strip()
+    if owner and owner == str(uid):
+        return f"{name}（你自己）" if name else "你自己"
+    if owner and owner == str(item.get("author_id")):
+        name = name or str(item.get("author") or "").strip()
+        return f"{name}（本次评论者）" if name else "本次评论者"
+    return name or "未知"
+
+
 class ManualActionBusy(RuntimeError):
     pass
 
@@ -355,6 +370,7 @@ class ManualActions:
                 "created_at": int(thread.get("created_at") or 0),
                 "read_focus": picked.get("focus", ""),
                 "material": {"platform": "tieba", "title": thread["title"],
+                             "post_author": _thread_author(thread, uid),
                              "content": thread.get("body", ""), "image_summary": image_summary,
                              "comments": comments}}
 
@@ -441,6 +457,11 @@ class ManualActions:
                       or (quote_pid if (own or known or item.get("quote_user_id")) else ""))
         try:
             full = await session.thread(tid)
+            for field in ("title", "body", "images"):
+                if not thread.get(field) and full.get(field):
+                    thread[field] = full[field]
+            if not positive(thread.get("author_id")) and positive(full.get("author_id")):
+                thread["author_id"] = full["author_id"]
             for row in full.get("posts", []):
                 row_pid = str(row.get("pid", ""))
                 if positive(row_pid) and row_pid not in rows:
@@ -559,6 +580,7 @@ class ManualActions:
                 return {"key": key, "thread": thread, "target": None, "seen_key": seen_key,
                         "selection_order": "reply_range_then_created_desc", "created_at": post["created_at"],
                         "material": {"platform": "tieba", "title": thread["title"], "content": thread["body"],
+                                     "post_author": _thread_author(thread, uid),
                                      "image_summary": image_summary,
                                      "comments": comments},
                         "skipped_reasons": skipped}
@@ -614,6 +636,15 @@ class ManualActions:
                                         if row.get("pid") == pid and row.get("author_id") == item["author_id"]), {})
             incoming_text = actual_incoming.get("content") or item["content"]
             context_parent = str(thread.get("context_parent_pid") or parent)
+            if item.get("is_floor"):
+                floor = next((row.get("floor") for row in thread["posts"]
+                              if str(row.get("pid")) == context_parent), None)
+                location = f"{floor} 楼的楼中楼" if positive(floor) else "楼中楼"
+            else:
+                floor = actual_incoming.get("floor")
+                location = f"{floor} 楼" if positive(floor) else ""
+            # 同一帖子里可能有多人插话，只有同一 UID 的历史才是与对方的往轮对话。
+            exchanges = [job for job in records if (job.get("incoming") or {}).get("author_id") == item["author_id"]]
             body_image_summary = await self._image_summary(
                 title=thread["title"], body=thread["body"], images=thread.get("images") or [])
             context_image_summary = await self._image_summary(
@@ -635,16 +666,19 @@ class ManualActions:
             return {"key": key, "thread": thread, "target": target, "incoming": item,
                     "material": {"platform": "tieba", "title": thread["title"], "content": thread["body"],
                                  "image_summary": body_image_summary,
-                                 "incoming": incoming_text, "author": item["author"],
+                                 "post_author": _thread_author(thread, uid, item),
+                                 "incoming_author": actual_incoming.get("author") or item["author"] or "未知",
+                                 "incoming_location": location, "incoming": incoming_text,
                                  "context_image_summary": context_image_summary,
                                  "incoming_image_summary": incoming_image_summary,
                                  "floor_context": floor_context,
                                  "same_floor_comments": same_floor_comments,
                                  "incoming_is_notification_preview": not bool(actual_incoming.get("content")),
-                                 "own_comment": own.get("content") or known.get("body", ""),
+                                 "own_comment": "" if str(own.get("floor")) == "1" else (
+                                      own.get("content") or known.get("body", "")),
                                  "notification_quote_unverified": item["quote_content"],
                                  "previous_exchanges": [{"incoming": job.get("incoming", {}).get("content", ""),
-                                                         "body": job.get("body", "")} for job in records[-5:]]}}
+                                                         "body": job.get("body", "")} for job in exchanges[-5:]]}}
         return {"skip": f"没有需要回复的新消息（读取{len(inbox)}条）", "skipped_reasons": sorted(set(skipped))}
 
     async def preview(self, kind):

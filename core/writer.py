@@ -57,6 +57,7 @@ _TEXT_FIELDS = (
 # 已知字段：渲染过的不再重复出现在「其他资料」里
 _KNOWN_FIELDS = {key for key, _ in _TEXT_FIELDS} | {
     "platform", "topics", "mood", "comments", "floor_context",
+    "post_author", "incoming_author", "incoming_location",
     "same_floor_comments", "previous_exchanges",
     "incoming_is_notification_preview", "notification_quote_unverified",
 }
@@ -143,7 +144,11 @@ def render_material(material: dict, kind: str = "comment") -> str:
     if platform:
         lines.append(f"平台：{_PLATFORM_LABELS.get(platform, platform)}")
 
+    reply = kind == "reply"
+    focused = reply or platform == "tieba"
     for key, label in _TEXT_FIELDS:
+        if focused and key in {"title", "author", "content", "image_summary", "incoming_image_summary", "incoming"}:
+            continue
         value = _flat(material.get(key))
         if value:
             lines.append(f"{label}：{value}")
@@ -160,7 +165,10 @@ def render_material(material: dict, kind: str = "comment") -> str:
     if comments:
         lines.append("已有评论：\n" + comments)
 
-    floors = _render_floor_context(material.get("floor_context"))
+    rows = material.get("floor_context") or []
+    if reply and material.get("incoming") and material.get("incoming_author"):
+        rows = [row for row in rows if not isinstance(row, dict) or row.get("role") != "incoming"]
+    floors = _render_floor_context(rows)
     if floors:
         lines.append("本楼上下文（“你”=你自己）：\n" + floors)
 
@@ -172,7 +180,7 @@ def render_material(material: dict, kind: str = "comment") -> str:
     if exchanges:
         lines.append("你和对方的往轮对话（“你”是你自己说的，“对方”是别人说的）：\n" + exchanges)
 
-    if material.get("incoming_is_notification_preview"):
+    if not reply and material.get("incoming_is_notification_preview"):
         lines.append("说明：对方这条只是通知里的预览，完整内容没读到。")
     quote = _flat(material.get("notification_quote_unverified"))
     if quote and not _already_shown(material, quote):
@@ -182,6 +190,29 @@ def render_material(material: dict, kind: str = "comment") -> str:
             if key not in _KNOWN_FIELDS and value not in (None, "", [], {})}
     if rest:
         lines.append("其他资料：\n" + "\n".join(f"  - {key}：{_flat(value)}" for key, value in rest.items()))
+
+    if focused:
+        # 旧版 reply 的 author 存的是评论者，不能当作主帖作者。
+        owner = material.get("post_author") or (material.get("author") if not reply else "")
+        post = [("标题", material.get("title")), ("帖子作者", owner),
+                ("帖子正文", material.get("content")), ("帖子图片的内容", material.get("image_summary"))]
+        if any(_flat(value) for _, value in post):
+            lines.append("【主帖背景】" if reply else "【本次要评论的主帖】")
+            lines.extend(f"{label}：{_flat(value)}" for label, value in post if _flat(value))
+        if reply:
+            lines.append("【本次回复目标】")
+            who = _flat(material.get("incoming_author") or material.get("author"))
+            location = _flat(material.get("incoming_location"))
+            if who:
+                lines.append(f"评论者：{who}")
+            if location:
+                lines.append(f"所在楼层：{location}")
+            if material.get("incoming_image_summary"):
+                lines.append("对方发来的图片内容：" + _flat(material["incoming_image_summary"]))
+            if material.get("incoming_is_notification_preview"):
+                lines.append("说明：以下仅为通知预览，完整内容未读到。")
+            if material.get("incoming"):
+                lines.append("对方刚回复你的：" + _flat(material["incoming"]))
 
     return "\n".join(lines) or "（本轮没有提供内容）"
 
@@ -236,7 +267,7 @@ _ANALYZE_SYSTEM = (
 
 
 def analyze_prompt(material: dict, kind: str, max_chars: int) -> str:
-    task = "回复对方刚发的那条评论" if kind == "reply" else "给这个帖子写一条评论"
+    task = "回复末尾的目标评论，注意区分帖子作者和评论者" if kind == "reply" else "给这个帖子写一条评论"
     return (
         f"有人要{task}。你先读材料，再给写稿的人一份要点，让他一句就说到点上。\n"
         "只写事实，不要给写作方向、不要提该怎么回、不要建议角度或态度。\n"
@@ -370,9 +401,11 @@ class DraftWriter:
                 if brief:
                     head += ("别人读完材料后给你的要点（只作参考，事实以材料为准）：\n" + brief
                              + "\n要点只是判断，不要照抄里面的句子，用你自己的口吻说一句。\n\n")
-                prompt = head + "实际内容：\n" + render_material(material, kind)
                 if memory.get("text"):
-                    prompt += "\n相关记忆（仅作背景，不能替代当前帖子上下文）：\n" + memory["text"]
+                    head += "相关记忆（仅作背景，不能替代当前帖子上下文）：\n" + memory["text"] + "\n\n"
+                if kind == "reply":
+                    head += "主帖用于理解语境。只接最后一条目标评论，分清楼主、你和评论者各自说的话。\n"
+                prompt = head + "实际内容：\n" + render_material(material, kind)
 
                 body, error = await self._write_loop(provider, prompt, system, max_chars, brief)
                 if error:
@@ -428,7 +461,7 @@ class DraftWriter:
         feedback = ""
         error = "empty_writer_body"
         for attempt in range(attempts):
-            turn_prompt = prompt + feedback
+            turn_prompt = (feedback.strip() + "\n\n" if feedback else "") + prompt
             if self.settings.bool("writer_log_io"):
                 logger.info("[cyber-life] writer 第%s/%s次输入\n--- system ---\n%s\n--- prompt ---\n%s",
                             attempt + 1, attempts, system, turn_prompt)

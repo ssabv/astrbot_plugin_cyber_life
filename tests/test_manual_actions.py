@@ -165,6 +165,46 @@ class ManualActionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(material["own_comment"], "还没忙完啊")
         self.assertEqual(self.actions.public()["manual_replies"], 1)
 
+    async def test_own_thread_reply_context(self):
+        from core.writer import render_material
+        thread = self.session.thread.return_value
+        thread.update(author_id="42", title="小鲸鱼回来了", body="换回原来的设定。")
+        thread["posts"][0].update(author_id="42", author="小鲸鱼ᵇᵒᵗ", content=thread["body"])
+        thread["posts"][1].update(author_id="99", author="鱼同学", content="典中典喵")
+        self.session.inbox.return_value = [dict(INCOMING, pid="102", quote_pid="101",
+                                                author="鱼同学", thread_author_id="42")]
+        self.actions.jobs["other"] = dict(ok=True, uid="42", thread={"tid": "123"},
+                                         incoming={"author_id": "88", "content": "隔壁的对话"})
+        selected = await self.actions.prepare(self.session, "reply", "42")
+        self.assertEqual(selected["target"]["author_id"], "99")
+        text = render_material(selected["material"], "reply")
+        self.assertIn("帖子作者：小鲸鱼ᵇᵒᵗ（你自己）", text)
+        self.assertNotIn("帖子作者：鱼同学", text)
+        self.assertNotIn("隔壁的对话", text)
+        self.assertNotIn("你自己发过的评论", text)
+        self.assertEqual(text.count("典中典喵"), 1)
+        self.assertTrue(text.endswith("评论者：鱼同学\n所在楼层：2 楼\n对方刚回复你的：典中典喵"))
+
+    async def test_missing_first_floor_and_owner_uid(self):
+        from core.manual_actions import _thread_author
+        item = dict(INCOMING, thread_author_id="0")
+        self.assertEqual(_thread_author({}, "42", item), "未知")
+        self.assertEqual(_thread_author({}, "42", dict(item, thread_author_id="42")), "你自己")
+        self.assertEqual(_thread_author({}, "42", INCOMING), "群友（本次评论者）")
+        self.assertEqual(_thread_author(THREAD, "42", item), "楼主（本次评论者）")
+
+    async def test_missing_anchor_body_and_nested_reply(self):
+        first = copy.deepcopy(THREAD)
+        anchor = dict(first, body="", author_id="0", posts=[first["posts"][1]])
+        self.session.thread.side_effect = [anchor, first]
+        self.session.inbox.return_value = [dict(INCOMING, is_floor=True, author_id="77")]
+        selected = await self.actions.prepare(self.session, "reply", "42")
+        data = selected["material"]
+        self.assertEqual(data["post_author"], "楼主")
+        self.assertEqual(data["content"], THREAD["body"])
+        self.assertEqual(data["incoming_location"], "2 楼的楼中楼")
+        self.assertTrue(data["incoming_is_notification_preview"])
+
     async def test_floor_reply_uses_real_parent_and_distinct_subcomment(self):
         incoming = {**INCOMING, "is_floor": True}
         self.session.inbox.return_value = [incoming]

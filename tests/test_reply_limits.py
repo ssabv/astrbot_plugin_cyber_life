@@ -238,7 +238,10 @@ class MentionPrepareTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("skip", selected)
         self.assertTrue(selected["incoming"]["from_mention"])
         self.assertEqual(selected["target"]["parent_pid"], "103")
-        self.assertEqual(selected["material"]["author"], "吧友2")
+        self.assertEqual(selected["target"]["author"], "吧友2")
+        self.assertEqual(selected["material"]["post_author"], "楼主")
+        self.assertEqual(selected["material"]["incoming_author"], "吧友3")
+        self.assertEqual(selected["material"]["incoming_location"], "3 楼")
         self.assertTrue(selected["material"]["incoming"])
 
     async def test_mentions_can_be_switched_off(self):
