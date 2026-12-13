@@ -242,7 +242,7 @@ def check_error(code, text="", *, verification: dict | None = None):
         return
     if str(code) in {"4", "40", "220034", "9012", "9014"} or re.search("验证|验证码|captcha", text, re.I):
         raise TiebaActionError("百度要求验证，账号已暂停，处理后请在概览恢复", verification_required=True, verification=verification)
-    if str(code) in {"1", "2", "3"} or re.search("登录|login", text, re.I):
+    if str(code) in {"1", "2", "3", "110000"} or re.search("登录|login", text, re.I):
         raise TiebaActionError("贴吧登录状态无效，请重新扫码登录")
     raise TiebaActionError(f"贴吧接口拒绝请求（错误码 {code}）")
 
@@ -487,18 +487,22 @@ class TiebaSession:
         common = pb_int(1, 2) + pb_str(2, "22.12.1.0") + pb_str(10, self.bduss)
         payload = pb_bytes(1, pb_str(1, "1") + pb_bytes(3, common))
         last_error = None
+        saw_empty = False
         for path in ("/c/u/feed/mentionme?cmd=303008", "/c/u/feed/atme?cmd=303008"):
             try:
                 raw = await self._request(
                     f"https://tiebac.baidu.com{path}&format=protobuf", multipart=payload)
-            except TiebaActionError as exc:
+                rows = parse_inbox(raw)
+            except (TiebaActionError, ValueError, UnicodeError) as exc:
+                # 错误 protobuf（HTTP 200 + error 字段）也要回退第二条路，不能直接中断。
                 last_error = exc
                 continue
-            try:
-                return parse_inbox(raw)
-            except (ValueError, UnicodeError) as exc:
-                last_error = exc
-                continue
+            if rows:
+                return rows
+            # 第一条路合法但为空时再试第二条，避免漏 @；两条都空才算真空。
+            saw_empty = True
+        if saw_empty:
+            return []
         if last_error is not None:
             raise TiebaActionError("贴吧 @ 提及接口不可用") from None
         return []

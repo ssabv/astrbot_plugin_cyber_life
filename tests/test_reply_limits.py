@@ -192,6 +192,29 @@ class MentionFeedTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.session.mentions()
         self.assertEqual(len(rows), 1)
 
+    async def test_mentions_falls_back_on_error_protobuf(self):
+        pb_bytes, pb_int, pb_str = self.pb
+        error = pb_bytes(1, pb_int(1, 999) + pb_str(2, "bad"))
+        self.session._request = AsyncMock(side_effect=[error, self._payload()])
+        rows = await self.session.mentions()
+        self.assertEqual(len(rows), 1)
+
+    async def test_mentions_empty_first_path_tries_second(self):
+        pb_bytes, _, _ = self.pb
+        self.session._request = AsyncMock(side_effect=[pb_bytes(2, b""), self._payload()])
+        rows = await self.session.mentions()
+        self.assertEqual(len(rows), 1)
+
+    async def test_mentions_both_empty_returns_empty(self):
+        pb_bytes, _, _ = self.pb
+        self.session._request = AsyncMock(side_effect=[pb_bytes(2, b""), pb_bytes(2, b"")])
+        self.assertEqual(await self.session.mentions(), [])
+
+    def test_check_error_110000_is_login_invalid(self):
+        from core.tieba_actions import TiebaActionError, check_error
+        with self.assertRaisesRegex(TiebaActionError, "登录状态无效"):
+            check_error(110000, "")
+
     async def test_mentions_raises_when_both_paths_fail(self):
         from core.tieba_actions import TiebaActionError
         self.session._request = AsyncMock(side_effect=TiebaActionError("no"))
