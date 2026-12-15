@@ -2356,12 +2356,16 @@ class BrowserManager:
                 });
                 return out.join(' ');
             };
-            const identityOf = (attrs) => {
+            const identityOf = (attrs, row) => {
                 const ids = {};
                 const grab = (re, key) => { const m = attrs.match(re); if (m) ids[key] = decodeURIComponent(m[1]); };
                 grab(/(?:user[_-]?id|uid)["'=:\s]+(\d{4,})/i, 'uid');
                 grab(/(?:username|user[_-]?name|\bun\b)["'=:\s]+([^\s"'&<>,}]+)/i, 'username');
-                grab(/(tb\.1\.[A-Za-z0-9_-]+)/, 'portrait');
+                if (ids.username && (ids.username.includes('=') || ids.username.startsWith('class'))) delete ids.username;
+                // 完整 portrait 是 tb.1.段.后缀，下拉头像 URL 里常只有 tb.1.段，两者都抓。
+                grab(/(tb\.1\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)/, 'portrait');
+                const img = row && row.querySelector('img');
+                const src = img && (img.currentSrc || img.src); if (src) ids.avatar = src.slice(0, 200);
                 return ids;
             };
             document.querySelectorAll('[role="option"],li,div,span,a').forEach((el) => {
@@ -2401,10 +2405,12 @@ class BrowserManager:
                 }
                 if (!overlay) return;
                 const attrs = attrText(row);
-                const ids = identityOf(attrs);
+                const ids = identityOf(attrs, row);
                 let identityHit = false;
                 if (spec.uid && ids.uid === String(spec.uid)) identityHit = true;
-                if (spec.portrait && ids.portrait === spec.portrait) identityHit = true;
+                if (spec.portrait && ids.portrait && (ids.portrait === spec.portrait
+                    || ids.portrait.startsWith(spec.portrait + '.')
+                    || spec.portrait.startsWith(ids.portrait + '.'))) identityHit = true;
                 if (spec.username && ((ids.username && low(ids.username) === low(spec.username))
                     || low(attrs).includes('un=' + low(spec.username))
                     || low(attrs).includes('username=' + low(spec.username)))) identityHit = true;
@@ -2445,6 +2451,26 @@ class BrowserManager:
             await page.wait_for_timeout(400)
         return last
 
+    async def _resolve_uid_portrait(self, uid: str) -> str:
+        """数字 uid -> portrait（signed profile 接口）。失败返回空，不阻断发楼。"""
+        def fetch() -> str:
+            import urllib.request
+            from urllib.parse import urlencode
+            params = {"uid": str(uid), "_client_type": "2", "_client_version": "12.20.1.0"}
+            signed = "".join(f"{k}={params[k]}" for k in sorted(params)) + "tiebaclient!!!"
+            params["sign"] = hashlib.md5(signed.encode()).hexdigest()
+            req = urllib.request.Request(
+                "https://c.tieba.baidu.com/c/u/user/profile",
+                data=urlencode(params).encode(), headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            return str((data.get("user") or {}).get("portrait") or "")
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(fetch), timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[cyber-life] uid=%s 换 portrait 失败 error_type=%s", uid, type(exc).__name__)
+            return ""
+
     async def _fill_tieba_editor_with_ats(
         self, page: Any, editor: Any, users: list[str], tail: str
     ) -> list[str]:
@@ -2464,6 +2490,15 @@ class BrowserManager:
         for raw in users:
             spec = parse_at_user(raw) or {"display": str(raw), "username": "", "uid": "", "portrait": ""}
             name = spec["display"]
+            if spec.get("uid") and not spec.get("portrait"):
+                resolved = await self._resolve_uid_portrait(spec["uid"])
+                if resolved:
+                    spec["portrait"] = resolved
+                    logger.info("[cyber-life] @%s uid=%s 换到 portrait=%s（下拉按段前缀匹配）",
+                                name, spec["uid"], resolved)
+                else:
+                    logger.warning("[cyber-life] @%s uid=%s 没换到 portrait；主页 id=tb.1.数字 不是 portrait，"
+                                   "对不上时从下面候选日志抄短 portrait（如 tb.1.69612544）填名单", name, spec["uid"])
             queries = [name]
             if spec.get("username") and spec["username"] != name:
                 queries.append(spec["username"])
@@ -2498,8 +2533,9 @@ class BrowserManager:
                             result.get("identities"))
                     break
                 if result.get("seen"):
-                    logger.info("[cyber-life] @%s 下拉里有同名但身份对不上：%s",
-                                name, result.get("seen"))
+                    logger.info("[cyber-life] @%s 下拉里有同名但身份对不上：%s。"
+                                "看 avatar 头像链接区分是谁，把对的那个 portrait（tb.1.段）抄进名单：%s|portrait:tb.1.段",
+                                name, result.get("seen"), name)
             if picked:
                 mentioned.append(name)
                 await page.wait_for_timeout(350)

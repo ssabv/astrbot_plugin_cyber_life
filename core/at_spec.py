@@ -1,7 +1,22 @@
-"""Parse @-floor user specs: 昵称 / 昵称|用户名 / 昵称|uid:123 / 昵称|portrait:tb.1.xxx."""
+"""Parse @-floor user specs: 昵称 / 昵称|用户名 / 昵称|uid:123 / 昵称|portrait:tb.1.xxx.
+
+贴吧 portrait 完整形如 tb.1.69612544.后缀（home/get/panel 返回），
+编辑器下拉里只能看到第一段 tb.1.69612544（头像 URL 里）。两种都可填，
+匹配时按段前缀比对。主页地址里 id=tb.1.5859951042 这种纯数字长串
+不是 portrait，是数字 uid，解析时转成 uid 再去接口换 portrait。
+"""
 from __future__ import annotations
 
 import re
+
+
+def portrait_match(spec_portrait: str, candidate_portrait: str) -> bool:
+    """短段 tb.1.69612544 与完整 tb.1.69612544.后缀 互为段前缀即命中。"""
+    a = str(spec_portrait or "").split("?")[0].strip()
+    b = str(candidate_portrait or "").split("?")[0].strip()
+    if not a or not b:
+        return False
+    return a == b or b.startswith(a + ".") or a.startswith(b + ".")
 
 
 def parse_at_user(value) -> dict | None:
@@ -23,13 +38,14 @@ def parse_at_user(value) -> dict | None:
                 return None
             spec["uid"] = uid
         elif low.startswith("portrait:"):
-            spec["portrait"] = part.split(":", 1)[1].split("?")[0]
-            if not spec["portrait"]:
+            portrait = part.split(":", 1)[1].split("?")[0]
+            if not portrait:
                 return None
+            _assign_portrait(spec, portrait)
         elif part.isdigit() and len(part) >= 5:
             spec["uid"] = part
         elif part.startswith("tb.1."):
-            spec["portrait"] = part.split("?")[0]
+            _assign_portrait(spec, part.split("?")[0])
         else:
             spec["username"] = part
     # Normalized raw form kept in config round-trips.
@@ -43,3 +59,16 @@ def parse_at_user(value) -> dict | None:
     spec["raw"] = "|".join([display] + tail)
     spec["key"] = spec["uid"] or spec["portrait"] or spec["username"] or display
     return spec
+
+
+def _assign_portrait(spec: dict, portrait: str) -> None:
+    # 容忍直接粘头像 URL：抽出 tb.1.段[.后缀]，剥掉 ?参数和 .jpg 等扩展名。
+    m = re.search(r"tb\.1\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?", portrait)
+    if m:
+        portrait = re.sub(r"\.(?:jpg|jpeg|png|webp)$", "", m.group(0), flags=re.I)
+    # tb.1.<9位以上纯数字> 是主页数字 id，不是 portrait 段（段是 7-8 位十六进制）。
+    m = re.fullmatch(r"tb\.1\.(\d{9,})", portrait)
+    if m:
+        spec["uid"] = m.group(1)
+    else:
+        spec["portrait"] = portrait
