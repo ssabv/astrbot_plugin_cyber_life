@@ -168,58 +168,59 @@ if __name__ == "__main__":
 
 class MentionFeedTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        from core.tieba_actions import pb_bytes, pb_int, pb_str
-        self.pb = (pb_bytes, pb_int, pb_str)
         self.session = TiebaSession(None, "default")
 
-    def _payload(self):
-        pb_bytes, pb_int, pb_str = self.pb
-        user = pb_int(2, 55) + pb_str(4, "吧友2") + pb_str(5, "portrait")
-        row = (pb_int(1, 123) + pb_int(2, 103) + pb_int(3, 100) + pb_str(5, "大肥鱼")
-               + pb_str(6, "@喵喵 你看这个") + pb_bytes(9, user))
-        return pb_bytes(2, pb_bytes(2, row))
+    def _payload(self, rows=None):
+        import json as _json
+        if rows is None:
+            rows = [{"thread_id": 123, "post_id": 103, "time": 100, "fname": "大肥鱼",
+                     "content": "@喵喵 你看这个", "type": 2, "quote_pid": 0,
+                     "replyer": {"id": 55, "name": "吧友2", "name_show": "吧友2",
+                                 "portrait": "tb.1.x?t=1"},
+                     "quote_user": {"id": 0}, "thread_author_user": {"id": 77}}]
+        return _json.dumps({"error_code": 0, "error_msg": "", "at_list": rows,
+                            "page": {"current_page": 1, "has_more": 0, "has_prev": 0}}).encode()
 
-    async def test_mentions_parse_like_inbox(self):
+    async def test_mentions_parse_atme_json(self):
         self.session._request = AsyncMock(return_value=self._payload())
         rows = await self.session.mentions()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["content"], "@喵喵 你看这个")
         self.assertEqual(rows[0]["author_id"], "55")
+        self.assertEqual(rows[0]["tid"], "123")
+        self.assertFalse(rows[0]["is_floor"])
+        # 请求必须是签名表单打 atme，不是 protobuf
+        url = self.session._request.await_args.args[0]
+        form = self.session._request.await_args.kwargs["form"]
+        self.assertTrue(url.endswith("/c/u/feed/atme"))
+        self.assertEqual(form["_client_type"], "20")
+        self.assertIn("sign", form)
 
-    async def test_mentions_falls_back_to_second_path(self):
-        from core.tieba_actions import TiebaActionError
-        self.session._request = AsyncMock(side_effect=[TiebaActionError("no"), self._payload()])
-        rows = await self.session.mentions()
-        self.assertEqual(len(rows), 1)
+    async def test_mentions_floor_type(self):
+        rows = [{"thread_id": 123, "post_id": 104, "time": 100, "fname": "大肥鱼",
+                 "content": "@喵喵 楼中楼", "type": 3, "quote_pid": 102,
+                 "replyer": {"id": 55, "name": "吧友2", "name_show": "", "portrait": "p"},
+                 "quote_user": {"id": 99}, "thread_author_user": {"id": 77}}]
+        self.session._request = AsyncMock(return_value=self._payload(rows))
+        got = await self.session.mentions()
+        self.assertTrue(got[0]["is_floor"])
+        self.assertEqual(got[0]["quote_pid"], "102")
+        self.assertEqual(got[0]["quote_user_id"], "99")
 
-    async def test_mentions_falls_back_on_error_protobuf(self):
-        pb_bytes, pb_int, pb_str = self.pb
-        error = pb_bytes(1, pb_int(1, 999) + pb_str(2, "bad"))
-        self.session._request = AsyncMock(side_effect=[error, self._payload()])
-        rows = await self.session.mentions()
-        self.assertEqual(len(rows), 1)
-
-    async def test_mentions_empty_first_path_tries_second(self):
-        pb_bytes, _, _ = self.pb
-        self.session._request = AsyncMock(side_effect=[pb_bytes(2, b""), self._payload()])
-        rows = await self.session.mentions()
-        self.assertEqual(len(rows), 1)
-
-    async def test_mentions_both_empty_returns_empty(self):
-        pb_bytes, _, _ = self.pb
-        self.session._request = AsyncMock(side_effect=[pb_bytes(2, b""), pb_bytes(2, b"")])
+    async def test_mentions_empty_list(self):
+        self.session._request = AsyncMock(return_value=self._payload([]))
         self.assertEqual(await self.session.mentions(), [])
+
+    async def test_mentions_bad_json_raises(self):
+        from core.tieba_actions import TiebaActionError
+        self.session._request = AsyncMock(return_value=b"not json")
+        with self.assertRaises(TiebaActionError):
+            await self.session.mentions()
 
     def test_check_error_110000_is_login_invalid(self):
         from core.tieba_actions import TiebaActionError, check_error
         with self.assertRaisesRegex(TiebaActionError, "登录状态无效"):
             check_error(110000, "")
-
-    async def test_mentions_raises_when_both_paths_fail(self):
-        from core.tieba_actions import TiebaActionError
-        self.session._request = AsyncMock(side_effect=TiebaActionError("no"))
-        with self.assertRaises(TiebaActionError):
-            await self.session.mentions()
 
 
 class MentionPrepareTests(unittest.IsolatedAsyncioTestCase):

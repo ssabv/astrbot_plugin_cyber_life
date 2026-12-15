@@ -314,6 +314,61 @@ class ManualActionsTests(unittest.IsolatedAsyncioTestCase):
         self.engine.browser.submit_tieba.assert_not_awaited()
 
 
+    def enable_at_floor(self, users=("用户甲", "用户乙"), text="你们怎么看"):
+        self.engine.settings.update({"at_floor_enabled": True, "at_floor_users": list(users),
+                                     "at_floor_text": text})
+
+    async def test_at_floor_disabled_or_empty_never_sends_extra(self):
+        job = await self.run_kind()
+        self.assertTrue(job["ok"])
+        self.engine.browser.submit_tieba.assert_awaited_once()
+        self.assertNotIn("tieba:atfloor:123", self.stats.seen_posts)
+        self.session.inbox.return_value = [copy.deepcopy(INCOMING)]
+        self.enable_at_floor(users=["@坏名字", "有 空格", "换\n行", ""])
+        job = await self.run_kind("reply", "fixture_request_2")
+        self.assertTrue(job["ok"])
+        self.assertEqual(self.engine.browser.submit_tieba.await_count, 2)
+        self.assertNotIn("tieba:atfloor:123", self.stats.seen_posts)
+
+    async def test_at_floor_sends_once_with_expected_body(self):
+        self.enable_at_floor(users=["用户甲", " 用户乙 ", "用户甲", "bad@name"])
+        job = await self.run_kind()
+        self.assertTrue(job["ok"])
+        self.assertEqual(self.engine.browser.submit_tieba.await_count, 2)
+        call = self.engine.browser.submit_tieba.await_args_list[1]
+        self.assertEqual(call.args, ("default", THREAD["url"], "@用户甲 @用户乙 你们怎么看"))
+        self.assertEqual(call.kwargs, {"target": None, "allowed_forums": ["大肥鱼"],
+                                       "author_id": "42", "job_id": "fixture_request_1"})
+        self.assertIn("tieba:atfloor:123", self.stats.seen_posts)
+        self.assertLessEqual(len(self.actions.at_floor_body(["用户甲", "用户乙"], "长" * 500)), 400)
+
+    async def test_at_floor_same_tid_only_once(self):
+        self.enable_at_floor()
+        first = await self.run_kind()
+        self.assertTrue(first["ok"])
+        self.session.inbox.return_value = [copy.deepcopy(INCOMING)]
+        second = await self.run_kind("reply", "fixture_request_2")
+        self.assertTrue(second["ok"])
+        self.assertEqual(second["thread"]["tid"], "123")
+        self.assertEqual(self.engine.browser.submit_tieba.await_count, 3)
+        extra = [call for call in self.engine.browser.submit_tieba.await_args_list if "@用户甲" in call.args[2]]
+        self.assertEqual(len(extra), 1)
+
+    async def test_at_floor_failure_does_not_fail_job(self):
+        self.enable_at_floor()
+        self.engine.browser.submit_tieba.side_effect = [
+            {"ok": True, "id": "200", "verified": True, "message": "页面已确认"},
+            RuntimeError("extra floor boom"),
+        ]
+        job = await self.run_kind()
+        self.assertTrue(job["ok"])
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["sent_pid"], "200")
+        self.assertEqual(self.engine.browser.submit_tieba.await_count, 2)
+        self.assertIn("tieba:atfloor:123", self.stats.seen_posts)
+        self.assertFalse(self.engine._busy)
+
+
 class TiebaProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_latest_feed_uses_publication_time_and_excludes_pinned_ads_invalid_time(self):
         session = TiebaSession(None, "default")

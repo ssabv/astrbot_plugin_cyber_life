@@ -227,6 +227,21 @@
     "type": "bool", "default": false,
     "hint": "贴吧页面本身会带回复关系，一般不用加；加了会在正文里多出 @昵称"
   },
+  "at_floor_enabled": {
+    "description": "成功后额外发一楼 @ 指定用户（默认关）",
+    "type": "bool", "default": false,
+    "hint": "评论或回复确认成功后，在同一个帖子里再发一楼 @ 指定用户；每个帖子只发一次"
+  },
+  "at_floor_users": {
+    "description": "额外楼层要 @ 的用户名",
+    "type": "list", "default": [],
+    "hint": "填写贴吧用户名，不含 @ 或空格；留空则不发"
+  },
+  "at_floor_text": {
+    "description": "额外楼层的正文",
+    "type": "string", "default": "你们怎么看",
+    "hint": "会接在 @ 用户名后面，整条正文最多 400 字"
+  },
   "tieba_tool_read": {
     "description": "工具化读帖：让模型自己调工具挑帖、读楼（照 dsh-tieba-dive）",
     "type": "bool", "default": true,

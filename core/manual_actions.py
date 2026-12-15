@@ -217,6 +217,64 @@ class ManualActions:
             raise TiebaActionError("请先填写允许的贴吧，再执行手动评论或回复")
         return allowed
 
+    def at_floor_users(self) -> list[str]:
+        raw = self.engine.settings.get("at_floor_users", [])
+        if isinstance(raw, str):
+            raw = re.split(r"[,，\s]+", raw)
+        users: list[str] = []
+        for value in raw or []:
+            name = str(value).strip()
+            if not name or re.search(r"[\s@]", name) or name in users:
+                continue
+            users.append(name)
+            if len(users) >= 10:
+                break
+        return users
+
+    @staticmethod
+    def at_floor_body(users: list[str], text: str) -> str:
+        parts = [f"@{name}" for name in users]
+        text = str(text or "").strip()
+        body = " ".join(parts + ([text] if text else []))
+        while len(body) > 400 and text:
+            text = text[:-1].rstrip()
+            body = " ".join(parts + ([text] if text else []))
+        while len(body) > 400 and len(parts) > 1:
+            parts.pop()
+            body = " ".join(parts + ([text] if text else []))
+        return body[:400].rstrip()
+
+    async def _maybe_at_floor(self, account_name: str, uid: str, thread: dict, request_id: str):
+        """成功后额外发一楼 @ 指定用户；失败只记日志，不影响原任务。"""
+        tid = str((thread or {}).get("tid") or "")
+        try:
+            if not self.engine.settings.bool("at_floor_enabled"):
+                return
+            users = self.at_floor_users()
+            if not users or not positive(tid):
+                return
+            marker = f"tieba:atfloor:{tid}"
+            stats = self.engine.stats()
+            if marker in stats.seen_posts:
+                return
+            body = self.at_floor_body(users, self.engine.settings.str("at_floor_text"))
+            if not body:
+                return
+            stats.seen_posts.append(marker)
+            self.engine.save()
+            outcome = await self.engine.browser.submit_tieba(
+                account_name, thread["url"], body, target=None,
+                allowed_forums=self.scope(), author_id=uid, job_id=request_id)
+            if outcome.get("ok"):
+                logger.info("[cyber-life] 额外@楼层已发送 tid=%s pid=%s", tid, outcome.get("id", ""))
+            else:
+                logger.warning("[cyber-life] 额外@楼层未确认 tid=%s message=%s", tid, outcome.get("message", ""))
+        except asyncio.CancelledError:
+            # 主回复已确认成功，额外楼被取消不改任务状态。
+            logger.warning("[cyber-life] 额外@楼层发送被取消 tid=%s", tid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[cyber-life] 额外@楼层发送失败 tid=%s error_type=%s", tid, type(exc).__name__)
+
     def key(self, uid, kind, tid, pid=""):
         return f"tieba:{uid}:{kind}:{tid}:{pid}"
 
@@ -814,6 +872,7 @@ class ManualActions:
                     stats.seen_posts.append("tieba:" + post_id)
                 if job.get("seen_key") and job["seen_key"] not in stats.seen_posts:
                     stats.seen_posts.append(job["seen_key"])
+                await self._maybe_at_floor(account.name, uid, job["thread"], request_id)
         except asyncio.CancelledError:
             job.update(state="uncertain" if submitted else "error", message="任务已中断；曾提交的目标不会自动重发")
             raise

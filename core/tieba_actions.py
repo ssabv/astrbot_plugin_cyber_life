@@ -271,6 +271,54 @@ def parse_inbox(payload: bytes) -> list[dict]:
     return result
 
 
+def parse_ats(payload: bytes) -> list[dict]:
+    """解析「@我的」JSON（/c/u/feed/atme 是签名表单+JSON，不是 protobuf）。
+
+    字段照 aiotieba get_ats 的公开结构：at_list[].thread_id/post_id/time/
+    fname/content/type/replyer/quote_pid/quote_user/thread_author_user。
+    输出形状与 parse_inbox 一致，供回复流程共用。
+    """
+    data = json.loads(payload)
+    if not isinstance(data, dict):
+        raise ValueError("missing atme response")
+    check_error(data.get("error_code", 0), str(data.get("error_msg") or ""))
+    rows = data.get("at_list")
+    if not isinstance(rows, list):
+        raise ValueError("missing at_list")
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        user = row.get("replyer") or {}
+        quote_user = row.get("quote_user") or {}
+        thread_author = row.get("thread_author_user") or {}
+        quote_content = ""
+        infos = row.get("new_floor_info") or []
+        if isinstance(infos, list) and len(infos) > 2 and isinstance(infos[-2], dict):
+            frags = infos[-2].get("content") or []
+            if isinstance(frags, list):
+                quote_content = "".join(
+                    str(f.get("text") or "") for f in frags if isinstance(f, dict))
+        try:
+            created = int(row.get("time") or 0)
+            kind = int(row.get("type") or 0)
+        except (TypeError, ValueError):
+            continue
+        item = {"tid": str(row.get("thread_id") or ""), "pid": str(row.get("post_id") or ""),
+                "created_at": created, "forum": str(row.get("fname") or ""),
+                "content": str(row.get("content") or ""),
+                "is_floor": kind == 3, "quote_content": quote_content,
+                "quote_pid": str(row.get("quote_pid") or ""),
+                "author_id": str(user.get("id") or ""),
+                "author": str(user.get("name_show") or user.get("name") or ""),
+                "portrait": str(user.get("portrait") or "").split("?")[0],
+                "quote_user_id": str(quote_user.get("id") or ""),
+                "thread_author_id": str(thread_author.get("id") or "")}
+        if all(positive(item[key]) for key in ("tid", "pid", "author_id")) and item["content"].strip():
+            result.append(item)
+    return result
+
+
 def parse_submission(payload: bytes) -> str:
     outer = fields(payload)
     error = message(outer, 1)
@@ -475,7 +523,7 @@ class TiebaSession:
 
     async def inbox(self) -> list[dict]:
         common = pb_int(1, 2) + pb_str(2, "22.12.1.0") + pb_str(10, self.bduss)
-        payload = pb_bytes(1, pb_str(1, "1") + pb_bytes(3, common))
+        payload = pb_bytes(1, pb_int(1, 1) + pb_bytes(3, common))
         raw = await self._request("https://tiebac.baidu.com/c/u/feed/replyme?cmd=303007&format=protobuf", multipart=payload)
         try:
             return parse_inbox(raw)
@@ -483,29 +531,21 @@ class TiebaSession:
             raise TiebaActionError("贴吧消息接口格式无法识别，本次不发送") from None
 
     async def mentions(self) -> list[dict]:
-        """读「@我的」：别人在帖子里 @ 你，不是回复你的帖子。"""
-        common = pb_int(1, 2) + pb_str(2, "22.12.1.0") + pb_str(10, self.bduss)
-        payload = pb_bytes(1, pb_str(1, "1") + pb_bytes(3, common))
-        last_error = None
-        saw_empty = False
-        for path in ("/c/u/feed/mentionme?cmd=303008", "/c/u/feed/atme?cmd=303008"):
-            try:
-                raw = await self._request(
-                    f"https://tiebac.baidu.com{path}&format=protobuf", multipart=payload)
-                rows = parse_inbox(raw)
-            except (TiebaActionError, ValueError, UnicodeError) as exc:
-                # 错误 protobuf（HTTP 200 + error 字段）也要回退第二条路，不能直接中断。
-                last_error = exc
-                continue
-            if rows:
-                return rows
-            # 第一条路合法但为空时再试第二条，避免漏 @；两条都空才算真空。
-            saw_empty = True
-        if saw_empty:
-            return []
-        if last_error is not None:
-            raise TiebaActionError("贴吧 @ 提及接口不可用") from None
-        return []
+        """读「@我的」：别人在帖子里 @ 你，不是回复你的帖子。
+
+        该接口是 PC 签名表单 + JSON 返回（aiotieba get_ats 同款），
+        不是 protobuf；旧实现按 protobuf 发 mentionme/atme 一直读不到。
+        """
+        params = [("_client_type", "20"), ("pn", "1")]
+        signed = "".join(f"{k}={v}" for k, v in sorted(params))
+        sign = hashlib.md5(
+            (signed + "36770b1f34c9bbf2e7d1a99d2b82fa9e").encode()).hexdigest()
+        form = {**dict(params), "sign": sign}
+        raw = await self._request("https://tiebac.baidu.com/c/u/feed/atme", form=form)
+        try:
+            return parse_ats(raw)
+        except (ValueError, UnicodeError):
+            raise TiebaActionError("贴吧 @ 提及接口格式无法识别") from None
 
     async def floor_comments(self, tid: str, parent_pid: str, *, limit: int = 8) -> list[dict]:
         """Read one floor's sub-comments; the caller decides how much context to use."""
