@@ -52,24 +52,72 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             evaluate=AsyncMock(side_effect=[True, False]),
         )
         editor = types.SimpleNamespace(click=AsyncMock())
-        miss = {"picked": False, "ambiguous": 0, "identities": [], "seen": []}
+        miss = {"picked": False, "ambiguous": 0, "identities": [], "seen": [],
+                "dropdown": ["某人 [{\"portrait\": \"tb.1.abc1234\"}] 容器=at-list"]}
         hit = {"picked": True, "ambiguous": 2, "identities": [{"uid": "1"}, {"uid": "2"}], "seen": []}
+        # 用户甲：只打 @ 的常用联系人轮就选到；DSH_静心 七轮全没选到
         with patch.object(self.manager, "_tieba_pick_at_candidate",
-                          new=AsyncMock(side_effect=[hit, miss, miss, miss, miss])) as pick:
+                          new=AsyncMock(side_effect=[hit] + [miss] * 7)) as pick:
             mentioned = await self.manager._fill_tieba_editor_with_ats(
                 page, editor, ["用户甲", "DSH_静心|dsh_user"], "你们怎么看")
         self.assertEqual(mentioned, ["用户甲"])
         typed = [call.args[0] for call in page.keyboard.type.await_args_list]
-        self.assertIn("用户甲", typed)
-        # DSH_静心 全名没选到后换用户名、再换下划线前段重试，最后降级纯文本
-        self.assertIn("DSH_静心", typed)
-        self.assertIn("dsh_user", typed)
-        self.assertIn("DSH", typed)
+        # DSH_静心 依次试：只打@、全名、用户名、静心、DSH、去下划线、DS，最后降级纯文本
+        for query in ("DSH_静心", "dsh_user", "静心", "DSH", "DSH静心", "DS"):
+            self.assertIn(query, typed)
         self.assertIn("@DSH_静心 ", typed)
         self.assertIn("你们怎么看", typed)
-        self.assertEqual(pick.await_count, 5)
+        self.assertEqual(pick.await_count, 8)
         spec = pick.await_args_list[1].args[1]
         self.assertEqual(spec["username"], "dsh_user")
+        # 常用联系人轮短等，搜索轮多等
+        self.assertEqual(pick.await_args_list[0].kwargs["attempts"], 6)
+        self.assertEqual(pick.await_args_list[2].kwargs["attempts"], 12)
+
+    def test_at_query_variants(self):
+        spec = {"display": "DSH_静心", "username": "", "uid": "",
+                "portrait": "tb.1.1cc57249"}
+        self.assertEqual(
+            BrowserManager._at_query_variants(spec),
+            ["", "DSH_静心", "静心", "DSH", "DSH静心", "DS"])
+        plain = {"display": "邪恶大肥鱼", "username": "", "uid": "",
+                 "portrait": "tb.1.69612544"}
+        self.assertEqual(BrowserManager._at_query_variants(plain),
+                         ["", "邪恶大肥鱼", "邪恶"])
+
+    async def test_at_fill_miss_logs_query_and_dropdown_and_cleans_up(self):
+        # 模拟编辑器文本：type 追加、Backspace 删一字，验证每轮残留清干净
+        # （含只打 @ 的空查询轮），最后只剩降级纯文本 + 正文。
+        buf: list[str] = []
+
+        async def fake_type(text, delay=0):
+            buf.extend(text)
+
+        async def fake_press(key):
+            if key == "Backspace" and buf:
+                buf.pop()
+
+        page = types.SimpleNamespace(
+            keyboard=types.SimpleNamespace(
+                press=AsyncMock(side_effect=fake_press),
+                type=AsyncMock(side_effect=fake_type)),
+            wait_for_timeout=AsyncMock(),
+        )
+        editor = types.SimpleNamespace(click=AsyncMock())
+        miss = {"picked": False, "ambiguous": 0, "identities": [], "seen": [],
+                "dropdown": ["路人甲 [{\"avatar\": \"https://x/tb.1.deadbeef.jpg\"}] 容器=at-list"]}
+        with patch.object(self.manager, "_tieba_pick_at_candidate",
+                          new=AsyncMock(return_value=miss)):
+            with self.assertLogs("browser-test", level="INFO") as logs:
+                mentioned = await self.manager._fill_tieba_editor_with_ats(
+                    page, editor, ["DSH_静心|portrait:tb.1.1cc57249"], "你们怎么看")
+        self.assertEqual(mentioned, [])
+        self.assertEqual("".join(buf), "@DSH_静心 你们怎么看")
+        joined = "\n".join(logs.output)
+        self.assertIn("查询词='静心'", joined)
+        self.assertIn("路人甲", joined)
+        self.assertIn("tb.1.deadbeef", joined)
+        self.assertIn("降级为纯文本", joined)
 
     def test_existing_plugin_cache_survives_playwright_version_change(self):
         cache = self.root / "astrbot_plugin_qzone_tools/browsers"

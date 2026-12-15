@@ -2331,12 +2331,14 @@ class BrowserManager:
             await page.keyboard.insert_text(text)
         await page.wait_for_timeout(450)
 
-    async def _tieba_pick_at_candidate(self, page: Any, spec: dict) -> dict:
+    async def _tieba_pick_at_candidate(self, page: Any, spec: dict, attempts: int = 12) -> dict:
         """等 @ 下拉并点选候选。spec 含 display/username/uid/portrait。
 
         配了身份（用户名/uid/portrait）只点身份命中的候选，绝不回退按昵称
         点同名的人；纯昵称多个同名时点最上面一个并在结果里报 ambiguous，
-        由调用方记警告。返回 {picked,count,ambiguous,identities,seen}。
+        由调用方记警告。返回 {picked,count,ambiguous,identities,seen,dropdown}，
+        dropdown 是下拉里实际看到的候选行（文本+头像/身份+容器类名），
+        选不到时靠它定位是下拉为空、搜不到人还是行被过滤。
         """
         script = r"""(spec) => {
             const norm = (s) => String(s || '').replace(/[\u200b-\u200d\ufeff]/g, '')
@@ -2400,7 +2402,7 @@ class BrowserManager:
                     const tag = ((node.className || '') + ' ' + (node.id || '') + ' ' +
                         ((node.getAttribute && node.getAttribute('role')) || '')).toLowerCase();
                     const pos = getComputedStyle(node).position;
-                    if (/at[-_ ]?(list|user|mention|suggest|panel|box)|mention|suggest|dropdown|popover|listbox|autocomplete|candidate|contact|selector|popup|layer|menu/.test(tag)
+                    if (/atwho|at[-_ ]?(list|user|mention|suggest|panel|box|wrap|view)|mention|suggest|dropdown|popover|listbox|autocomplete|candidate|contact|selector|popup|layer|menu/.test(tag)
                         || pos === 'fixed' || pos === 'absolute') { overlay = true; break; }
                 }
                 if (!overlay) return;
@@ -2428,24 +2430,98 @@ class BrowserManager:
                 }
             });
             const pool = [...rows.values()].sort((a, b) => b.score - a.score || a.top - b.top || a.left - b.left);
-            if (!pool.length) return {picked: false, count: 0, ambiguous: 0,
-                identities: [], seen: [...new Set(seen)].slice(0, 6)};
+            // 诊断 + 兜底：把下拉浮层里实际出现的每一行都抓下来（文本/头像/身份），
+            // 不要求文本含全名。搜不到时日志靠它定位；配了 portrait/uid/用户名时，
+            // 身份对上的行哪怕文本对不上（只显示用户名/被截断）也直接点。
+            const diagRows = [];
+            const diagSeen = new Set();
+            const contSel = '[class*="atwho"],[class*="at-"],[class*="at_"],[class*="mention"],'
+                + '[class*="suggest"],[class*="dropdown"],[class*="autocomplete"],'
+                + '[class*="candidate"],[class*="contact"],[role="listbox"]';
+            document.querySelectorAll(contSel).forEach((cont) => {
+                if (cont.closest('[contenteditable="true"],textarea')) return;
+                const cr = cont.getBoundingClientRect();
+                if (cr.width < 60 || cr.height < 16 || cr.height > 700) return;
+                if (cr.bottom < 0 || cr.top > innerHeight) return;
+                const cs = getComputedStyle(cont);
+                if (cs.display === 'none' || cs.visibility === 'hidden') return;
+                if (norm(cont.innerText).length > 2000) return;
+                const contTag = ((cont.className || '') + ' ' + (cont.id || '')).toLowerCase();
+                const strong = /atwho|mention|suggest|autocomplete|at[-_](list|user|mention|suggest|panel|box|wrap|view)/.test(contTag);
+                let cand = [...cont.querySelectorAll('li,[role="option"]')];
+                if (!cand.length) {
+                    cand = [...cont.querySelectorAll('a,div')].filter((d) => {
+                        const dt = norm(d.innerText);
+                        return d.querySelector('img') && dt && dt.length <= 80
+                            && ![...d.children].some((c) => c.querySelector
+                                && c.querySelector('img') && norm(c.innerText) === dt);
+                    });
+                }
+                cand.forEach((row) => {
+                    const t = norm(row.innerText);
+                    if (!t || t.length > 80) return;
+                    const r = row.getBoundingClientRect();
+                    if (r.width < 40 || r.height < 12 || r.height > 140) return;
+                    if (r.bottom < 0 || r.top > innerHeight) return;
+                    const st = getComputedStyle(row);
+                    if (st.display === 'none' || st.visibility === 'hidden') return;
+                    const ids = identityOf(attrText(row), row);
+                    const key = t + '|' + (ids.portrait || ids.avatar || ids.uid || '');
+                    if (diagSeen.has(key)) return;
+                    diagSeen.add(key);
+                    diagRows.push({el: row, text: t.slice(0, 40), ids,
+                        top: r.top, left: r.left, strong,
+                        cont: String(cont.className || cont.id || '').slice(0, 60)});
+                });
+            });
+            diagRows.sort((a, b) => (b.strong - a.strong) || a.top - b.top || a.left - b.left);
+            const dropdown = diagRows.slice(0, 8).map((c) =>
+                c.text + ' [' + JSON.stringify(c.ids) + '] 容器=' + c.cont);
+            if (!pool.length) {
+                const hasIdentity = Boolean(spec.uid || spec.portrait || spec.username);
+                const idHit = (c) => (spec.uid && c.ids.uid === String(spec.uid))
+                    || (spec.portrait && c.ids.portrait && (c.ids.portrait === spec.portrait
+                        || c.ids.portrait.startsWith(spec.portrait + '.')
+                        || spec.portrait.startsWith(c.ids.portrait + '.')))
+                    || (spec.username && c.ids.username
+                        && low(c.ids.username) === low(spec.username));
+                let fallback = hasIdentity ? diagRows.filter(idHit) : [];
+                if (!fallback.length && !hasIdentity) {
+                    fallback = diagRows.filter((c) => c.strong
+                        && (c.text === name || c.text === '@' + name));
+                }
+                if (fallback.length) {
+                    fallback[0].el.click();
+                    return {picked: true, count: fallback.length,
+                        ambiguous: fallback.length,
+                        identities: fallback.map((c) => c.ids), seen: [],
+                        dropdown, via: hasIdentity ? 'identity-diag' : 'exact-diag'};
+                }
+                return {picked: false, count: 0, ambiguous: 0,
+                    identities: [], seen: [...new Set(seen)].slice(0, 6), dropdown};
+            }
             const topScore = pool[0].score;
             const same = pool.filter((c) => c.score === topScore);
             pool[0].el.click();
             return {picked: true, count: pool.length, ambiguous: same.length,
-                identities: same.map((c) => c.ids), seen: []};
+                identities: same.map((c) => c.ids), seen: [], dropdown};
         }"""
-        last = {"picked": False, "count": 0, "ambiguous": 0, "identities": [], "seen": []}
-        for attempt in range(16):
+        last = {"picked": False, "count": 0, "ambiguous": 0,
+                "identities": [], "seen": [], "dropdown": []}
+        for attempt in range(max(1, attempts)):
             try:
                 result = await page.evaluate(script, spec)
                 if isinstance(result, dict):
+                    # 下拉闪烁时后一轮可能抓空，保留见过最全的那份快照给日志。
+                    if not result.get("dropdown") and last.get("dropdown"):
+                        result = {**result, "dropdown": last["dropdown"]}
+                    if not result.get("seen") and last.get("seen"):
+                        result = {**result, "seen": last["seen"]}
                     last = result
                     if result.get("picked"):
                         return result
             except Exception as exc:  # noqa: BLE001
-                if attempt in (0, 15):
+                if attempt in (0, attempts - 1):
                     logger.warning("[cyber-life] @%s 候选检查异常（继续等）error_type=%s",
                                    spec.get("display", ""), type(exc).__name__)
             await page.wait_for_timeout(400)
@@ -2477,13 +2553,36 @@ class BrowserManager:
             logger.warning("[cyber-life] uid=%s 换 portrait 失败 error_type=%s", uid, type(exc).__name__)
             return "", "", ""
 
+    @staticmethod
+    def _at_query_variants(spec: dict) -> list[str]:
+        """@ 下拉查询词顺序：先只打 @（常用联系人列表，常直接有目标，
+        不依赖搜索），再全名、用户名、下划线/连字符分段（如 DSH_静心 的
+        静心、DSH）、去分隔符全名、前两字。带下划线的名字全名搜索可能
+        搜不到（DSH_静心 实测三轮全空），分段词是关键兜底。"""
+        name = str(spec.get("display") or "")
+        queries = ["", name]
+        username = str(spec.get("username") or "")
+        if username and username != name:
+            queries.append(username)
+        parts = [p for p in re.split(r"[_\-\s]", name) if len(p) >= 2]
+        # 后段（如静心）通常比前段（如 DSH）更独特，先试后段。
+        queries.extend(reversed(parts))
+        squashed = re.sub(r"[_\-\s]", "", name)
+        if squashed and squashed != name:
+            queries.append(squashed)
+        if len(name) > 3:
+            queries.append(name[:2])
+        return list(dict.fromkeys(q for q in queries if q or q == ""))
+
     async def _fill_tieba_editor_with_ats(
         self, page: Any, editor: Any, users: list[str], tail: str
     ) -> list[str]:
         """逐字输入 @名字并点选下拉候选，生成真正的 @ 节点。
 
         名单项可带精确身份（昵称|用户名 / 昵称|uid:123 / 昵称|portrait:…）。
-        第一次查询没选到时换查询词重试（用户名、下划线前段），最后降级纯文本。
+        先只打 @ 看常用联系人，没选到再换查询词重试（全名、用户名、
+        分段词等，见 _at_query_variants），最后降级纯文本。每轮没选到
+        都记日志：查询词 + 下拉里实际看到的候选行，方便真机定位。
         """
         await editor.click(timeout=5000)
         await page.wait_for_timeout(250)
@@ -2510,32 +2609,34 @@ class BrowserManager:
                 else:
                     logger.warning("[cyber-life] @%s uid=%s 没换到 portrait；APP 主页数字 ID 不是 uid，"
                                    "对不上时从下面候选日志抄短 portrait（如 tb.1.69612544）填名单", name, spec["uid"])
-            queries = [name]
-            if spec.get("username") and spec["username"] != name:
-                queries.append(spec["username"])
-            prefix = re.split(r"[_\-]", name)[0]
-            if len(prefix) >= 2 and prefix != name:
-                queries.append(prefix)
-            if len(name) > 3:
-                queries.append(name[:2])
-            queries = list(dict.fromkeys(queries))
+            queries = self._at_query_variants(spec)
             picked = False
-            typed = ""
+            typed: str | None = None  # None=还没打 @；""=只打了 @（常用联系人轮）
+            last_dropdown: list = []
             for query in queries:
-                if typed:
+                if typed is not None:
                     for _ in range(len(typed) + 1):
                         await page.keyboard.press("Backspace")
                     await page.wait_for_timeout(200)
                 await page.keyboard.type("@", delay=80)
-                await page.wait_for_timeout(350)
-                await page.keyboard.type(query, delay=110)
+                # 等常用联系人列表先出来，再逐字打查询词触发搜索。
+                await page.wait_for_timeout(500)
+                if query:
+                    await page.keyboard.type(query, delay=110)
                 typed = query
                 await page.wait_for_timeout(600)
-                result = await self._tieba_pick_at_candidate(page, spec)
+                # 常用联系人轮出现得快，短等；搜索轮多等一会儿。
+                result = await self._tieba_pick_at_candidate(
+                    page, spec, attempts=6 if not query else 12)
                 if isinstance(result, bool):  # 旧 mock 兼容
-                    result = {"picked": result, "ambiguous": 1, "identities": [], "seen": []}
+                    result = {"picked": result, "ambiguous": 1,
+                              "identities": [], "seen": [], "dropdown": []}
+                if result.get("dropdown"):
+                    last_dropdown = result["dropdown"]
                 if result.get("picked"):
                     picked = True
+                    logger.info("[cyber-life] @%s 已点选下拉候选 查询词=%r via=%s",
+                                name, query, result.get("via") or "text")
                     if int(result.get("ambiguous") or 1) > 1:
                         logger.warning(
                             "[cyber-life] @%s 有 %s 个同名候选，已选最上面一个，可能艾错人；"
@@ -2543,10 +2644,11 @@ class BrowserManager:
                             "（候选身份 %s）", name, result.get("ambiguous"),
                             result.get("identities"))
                     break
-                if result.get("seen"):
-                    logger.info("[cyber-life] @%s 下拉里有同名但身份对不上：%s。"
-                                "看 avatar 头像链接区分是谁，把对的那个 portrait（tb.1.段）抄进名单：%s|portrait:tb.1.段",
-                                name, result.get("seen"), name)
+                logger.info(
+                    "[cyber-life] @%s 查询词=%r 没选到，下拉实际候选：%s%s",
+                    name, query,
+                    result.get("dropdown") or "（下拉为空或没抓到候选行）",
+                    f"；同名但身份对不上：{result['seen']}" if result.get("seen") else "")
             if picked:
                 mentioned.append(name)
                 await page.wait_for_timeout(350)
@@ -2556,12 +2658,14 @@ class BrowserManager:
                     pass
             else:
                 # 清掉查询残留，恢复成纯文本 @昵称。
-                for _ in range(len(typed) + 1):
+                for _ in range(len(typed or "") + 1):
                     await page.keyboard.press("Backspace")
                 await page.keyboard.type(f"@{name} ", delay=40)
                 logger.warning("[cyber-life] @%s 没找到下拉候选，降级为纯文本（对方可能收不到提醒）；"
+                               "试过的查询词=%s；最后一轮下拉实际候选：%s；"
                                "同名/搜不到时名单可填精确格式 昵称|用户名 或 昵称|uid:数字 或 昵称|portrait:tb.1.xxx",
-                               name)
+                               name, queries,
+                               last_dropdown or "（下拉为空或没抓到候选行）")
             await page.wait_for_timeout(300)
         if tail:
             await page.keyboard.type(tail, delay=25)
