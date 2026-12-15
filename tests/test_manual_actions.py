@@ -338,7 +338,8 @@ class ManualActionsTests(unittest.IsolatedAsyncioTestCase):
         call = self.engine.browser.submit_tieba.await_args_list[1]
         self.assertEqual(call.args, ("default", THREAD["url"], "@用户甲 @用户乙 你们怎么看"))
         self.assertEqual(call.kwargs, {"target": None, "allowed_forums": ["大肥鱼"],
-                                       "author_id": "42", "job_id": "fixture_request_1"})
+                                       "author_id": "42", "job_id": "fixture_request_1",
+                                       "at_users": ["用户甲", "用户乙"]})
         self.assertIn("tieba:atfloor:123", self.stats.seen_posts)
         self.assertLessEqual(len(self.actions.at_floor_body(["用户甲", "用户乙"], "长" * 500)), 400)
 

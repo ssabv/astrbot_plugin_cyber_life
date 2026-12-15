@@ -264,7 +264,8 @@ class ManualActions:
             self.engine.save()
             outcome = await self.engine.browser.submit_tieba(
                 account_name, thread["url"], body, target=None,
-                allowed_forums=self.scope(), author_id=uid, job_id=request_id)
+                allowed_forums=self.scope(), author_id=uid, job_id=request_id,
+                at_users=users)
             if outcome.get("ok"):
                 logger.info("[cyber-life] 额外@楼层已发送 tid=%s pid=%s", tid, outcome.get("id", ""))
             else:

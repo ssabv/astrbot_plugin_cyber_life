@@ -44,6 +44,25 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         path.chmod(0o755)
         return str(path)
 
+    async def test_at_fill_types_and_picks_dropdown_candidate(self):
+        page = types.SimpleNamespace(
+            keyboard=types.SimpleNamespace(
+                press=AsyncMock(), type=AsyncMock()),
+            wait_for_timeout=AsyncMock(),
+            evaluate=AsyncMock(side_effect=[True, False]),
+        )
+        editor = types.SimpleNamespace(click=AsyncMock())
+        with patch.object(self.manager, "_tieba_pick_at_candidate",
+                          new=AsyncMock(side_effect=[True, False])) as pick:
+            mentioned = await self.manager._fill_tieba_editor_with_ats(
+                page, editor, ["用户甲", "用户乙"], "你们怎么看")
+        self.assertEqual(mentioned, ["用户甲"])
+        typed = [call.args[0] for call in page.keyboard.type.await_args_list]
+        self.assertIn("@用户甲", typed)
+        self.assertIn("@用户乙", typed)
+        self.assertIn("你们怎么看", typed)
+        self.assertEqual(pick.await_count, 2)
+
     def test_existing_plugin_cache_survives_playwright_version_change(self):
         cache = self.root / "astrbot_plugin_qzone_tools/browsers"
         expected = self.binary(cache)

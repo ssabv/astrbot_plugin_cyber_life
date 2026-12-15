@@ -612,6 +612,7 @@ class BrowserManager:
         allowed_forums: list[str] | None = None,
         author_id: str = "",
         job_id: str = "",
+        at_users: list[str] | None = None,
     ) -> dict[str, Any]:
         """Write a Tieba comment through the page itself, including its captcha.
 
@@ -718,8 +719,22 @@ class BrowserManager:
                 if author and f"@{author}" not in text:
                     text = f"@{author} {text}"
                     logger.info("[cyber-life] 楼中楼回复加上 @%s（正文 %s 字）", author, len(text))
-            await self._fill_tieba_editor(page, editor, text)
-            if not await self._editor_contains(editor, text):
+            at_mentioned: list[str] = []
+            if at_users and not target:
+                # 真正的 @ 必须逐字打出 @名字、等编辑器下拉并点选候选人，
+                # 直接 fill 纯文本只是普通文字，对方收不到提醒。
+                tail = text
+                for user in at_users:
+                    tail = tail.removeprefix(f"@{user} ").removeprefix(f"@{user}")
+                at_mentioned = await self._fill_tieba_editor_with_ats(
+                    page, editor, list(at_users), tail.strip())
+                logger.info("[cyber-life] @楼真正艾特成功 %s/%s 人 %s",
+                            len(at_mentioned), len(at_users), at_mentioned)
+                accepted = await self._editor_contains(editor, tail.strip()) if tail.strip() else True
+            else:
+                await self._fill_tieba_editor(page, editor, text)
+                accepted = await self._editor_contains(editor, text)
+            if not accepted:
                 await page.screenshot(path=str(shot), type="png")
                 return {"ok": False, "message": "评论框没有接受正文，本次不发送",
                         "screenshot": str(shot)}
@@ -2313,6 +2328,86 @@ class BrowserManager:
                 pass
             await page.keyboard.insert_text(text)
         await page.wait_for_timeout(450)
+
+    async def _tieba_pick_at_candidate(self, page: Any, name: str) -> bool:
+        """等 @ 下拉出现并点选与名字精确匹配的候选人；选不到返回 False。"""
+        script = """(name) => {
+            const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+            const exact = [];
+            const prefixed = [];
+            document.querySelectorAll('[role="option"],li,div,span,a').forEach((el) => {
+                const t = norm(el.innerText);
+                if (!t || t.length > name.length + 20) return;
+                const isExact = t === name || t === '@' + name;
+                const isPrefixed = t.startsWith(name + ' ') || t.startsWith('@' + name + ' ');
+                if (!isExact && !isPrefixed) return;
+                const r = el.getBoundingClientRect();
+                if (r.width < 10 || r.height < 10 || r.height > 90) return;
+                const style = getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') return;
+                if (el.closest('[contenteditable="true"],textarea')) return;
+                let node = el;
+                let inDropdown = false;
+                for (let i = 0; i < 6 && node; i += 1, node = node.parentElement) {
+                    const tag = ((node.className || '') + ' ' + (node.id || '') + ' ' +
+                        ((node.getAttribute && node.getAttribute('role')) || '')).toLowerCase();
+                    if (/at[-_ ]?(list|user|mention|suggest)|mention|suggest|dropdown|popover|listbox|menu/.test(tag)) {
+                        inDropdown = true;
+                        break;
+                    }
+                }
+                if (!inDropdown) return;
+                (isExact ? exact : prefixed).push({el, area: r.width * r.height});
+            });
+            const pool = exact.length ? exact : prefixed;
+            if (!pool.length) return false;
+            pool.sort((a, b) => a.area - b.area);
+            pool[0].el.click();
+            return true;
+        }"""
+        for _ in range(10):
+            try:
+                if await page.evaluate(script, name):
+                    return True
+            except Exception:  # noqa: BLE001
+                return False
+            await page.wait_for_timeout(350)
+        return False
+
+    async def _fill_tieba_editor_with_ats(
+        self, page: Any, editor: Any, users: list[str], tail: str
+    ) -> list[str]:
+        """逐字输入 @名字并点选下拉候选，生成真正的 @ 节点。
+
+        返回真正艾特成功的名字；选不到候选的保留纯文本并记日志。
+        """
+        await editor.click(timeout=5000)
+        await page.wait_for_timeout(250)
+        try:
+            await page.keyboard.press("Control+A")
+            await page.keyboard.press("Backspace")
+        except Exception:  # noqa: BLE001
+            pass
+        mentioned: list[str] = []
+        for name in users:
+            await page.keyboard.type(f"@{name}", delay=70)
+            await page.wait_for_timeout(500)
+            if await self._tieba_pick_at_candidate(page, name):
+                mentioned.append(name)
+                await page.wait_for_timeout(350)
+                # 点选后编辑器通常自带空格；没有就补一个，保证下一个 @ 能触发下拉。
+                try:
+                    await page.keyboard.type(" ")
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                logger.warning("[cyber-life] @%s 没找到下拉候选，降级为纯文本（对方可能收不到提醒）", name)
+                await page.keyboard.type(" ")
+            await page.wait_for_timeout(300)
+        if tail:
+            await page.keyboard.type(tail, delay=25)
+        await page.wait_for_timeout(450)
+        return mentioned
 
     async def _editor_contains(self, editor: Any, text: str) -> bool:
         try:
