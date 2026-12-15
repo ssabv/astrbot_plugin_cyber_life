@@ -2451,9 +2451,13 @@ class BrowserManager:
             await page.wait_for_timeout(400)
         return last
 
-    async def _resolve_uid_portrait(self, uid: str) -> str:
-        """数字 uid -> portrait（signed profile 接口）。失败返回空，不阻断发楼。"""
-        def fetch() -> str:
+    async def _resolve_uid_portrait(self, uid: str) -> tuple[str, str, str]:
+        """数字 uid -> (portrait, 用户名, 昵称)（signed profile 接口）。失败返回空元组，不阻断发楼。
+
+        注意 APP 主页显示的数字 ID 不是接口 uid：拿它查只会得到用户名/昵称
+        都为空的空壳账号，portrait 也对不上任何候选，调用方据此警告。
+        """
+        def fetch() -> tuple[str, str, str]:
             import urllib.request
             from urllib.parse import urlencode
             params = {"uid": str(uid), "_client_type": "2", "_client_version": "12.20.1.0"}
@@ -2464,12 +2468,14 @@ class BrowserManager:
                 data=urlencode(params).encode(), headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
-            return str((data.get("user") or {}).get("portrait") or "")
+            user = data.get("user") or {}
+            return (str(user.get("portrait") or ""), str(user.get("name") or ""),
+                    str(user.get("name_show") or ""))
         try:
             return await asyncio.wait_for(asyncio.to_thread(fetch), timeout=10)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[cyber-life] uid=%s 换 portrait 失败 error_type=%s", uid, type(exc).__name__)
-            return ""
+            return "", "", ""
 
     async def _fill_tieba_editor_with_ats(
         self, page: Any, editor: Any, users: list[str], tail: str
@@ -2491,13 +2497,18 @@ class BrowserManager:
             spec = parse_at_user(raw) or {"display": str(raw), "username": "", "uid": "", "portrait": ""}
             name = spec["display"]
             if spec.get("uid") and not spec.get("portrait"):
-                resolved = await self._resolve_uid_portrait(spec["uid"])
-                if resolved:
+                resolved, uname, nick = await self._resolve_uid_portrait(spec["uid"])
+                if resolved and (uname or nick):
                     spec["portrait"] = resolved
-                    logger.info("[cyber-life] @%s uid=%s 换到 portrait=%s（下拉按段前缀匹配）",
-                                name, spec["uid"], resolved)
+                    logger.info("[cyber-life] @%s uid=%s 换到 portrait=%s（用户名=%s 昵称=%s，下拉按段前缀匹配）",
+                                name, spec["uid"], resolved, uname, nick)
+                elif resolved:
+                    logger.warning("[cyber-life] @%s uid=%s 查到的是空壳账号（用户名/昵称都空），"
+                                   "APP 主页显示的数字 ID 不是 uid，填它选不到人；"
+                                   "改填 昵称|portrait:tb.1.段 或 昵称|用户名，"
+                                   "段从下面候选日志抄（如 tb.1.69612544）", name, spec["uid"])
                 else:
-                    logger.warning("[cyber-life] @%s uid=%s 没换到 portrait；主页 id=tb.1.数字 不是 portrait，"
+                    logger.warning("[cyber-life] @%s uid=%s 没换到 portrait；APP 主页数字 ID 不是 uid，"
                                    "对不上时从下面候选日志抄短 portrait（如 tb.1.69612544）填名单", name, spec["uid"])
             queries = [name]
             if spec.get("username") and spec["username"] != name:

@@ -2,8 +2,10 @@
 
 贴吧 portrait 完整形如 tb.1.69612544.后缀（home/get/panel 返回），
 编辑器下拉里只能看到第一段 tb.1.69612544（头像 URL 里）。两种都可填，
-匹配时按段前缀比对。主页地址里 id=tb.1.5859951042 这种纯数字长串
-不是 portrait，是数字 uid，解析时转成 uid 再去接口换 portrait。
+匹配时按段前缀比对。主页地址 id=tb.1.5859951042 和 APP 主页显示的
+数字 ID 都不是接口 uid（实测：动漫头邪恶大肥鱼 APP ID 5859951042，
+接口 uid 是 7087882723，portrait 段 69612544；拿 APP ID 查 profile
+只得到空壳账号）。纯数字长串仍按 uid 解析，换算时校验空壳并警告。
 """
 from __future__ import annotations
 
