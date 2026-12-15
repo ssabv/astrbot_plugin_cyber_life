@@ -872,7 +872,8 @@ class ManualActions:
                     stats.seen_posts.append("tieba:" + post_id)
                 if job.get("seen_key") and job["seen_key"] not in stats.seen_posts:
                     stats.seen_posts.append(job["seen_key"])
-                await self._maybe_at_floor(account.name, uid, job["thread"], request_id)
+                if job["kind"] == "comment":
+                    await self._maybe_at_floor(account.name, uid, job["thread"], request_id)
         except asyncio.CancelledError:
             job.update(state="uncertain" if submitted else "error", message="任务已中断；曾提交的目标不会自动重发")
             raise

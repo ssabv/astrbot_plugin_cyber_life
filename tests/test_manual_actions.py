@@ -368,6 +368,18 @@ class ManualActionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tieba:atfloor:123", self.stats.seen_posts)
         self.assertFalse(self.engine._busy)
 
+    async def test_at_floor_reply_does_not_trigger_or_claim(self):
+        self.enable_at_floor()
+        self.session.inbox.return_value = [copy.deepcopy(INCOMING)]
+        reply = await self.run_kind("reply", "fixture_request_1")
+        self.assertTrue(reply["ok"])
+        self.engine.browser.submit_tieba.assert_awaited_once()
+        self.assertNotIn("tieba:atfloor:123", self.stats.seen_posts)
+        comment = await self.run_kind("comment", "fixture_request_2")
+        self.assertTrue(comment["ok"])
+        self.assertEqual(self.engine.browser.submit_tieba.await_count, 3)
+        self.assertIn("tieba:atfloor:123", self.stats.seen_posts)
+
 
 class TiebaProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_latest_feed_uses_publication_time_and_excludes_pinned_ads_invalid_time(self):
