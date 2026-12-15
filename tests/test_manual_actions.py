@@ -343,6 +343,16 @@ class ManualActionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tieba:atfloor:123", self.stats.seen_posts)
         self.assertLessEqual(len(self.actions.at_floor_body(["用户甲", "用户乙"], "长" * 500)), 400)
 
+    async def test_at_floor_exact_spec_keeps_identity_body_uses_display(self):
+        self.enable_at_floor(users=["邪恶大肥鱼|portrait:tb.1.abc123", "邪恶大肥鱼|uid:987654",
+                                    "DSH_静心|dsh_user", "坏|有 空格"])
+        job = await self.run_kind()
+        self.assertTrue(job["ok"])
+        call = self.engine.browser.submit_tieba.await_args_list[1]
+        self.assertEqual(call.args[2], "@邪恶大肥鱼 @邪恶大肥鱼 @DSH_静心 你们怎么看")
+        self.assertEqual(call.kwargs["at_users"],
+                         ["邪恶大肥鱼|portrait:tb.1.abc123", "邪恶大肥鱼|uid:987654", "DSH_静心|dsh_user"])
+
     async def test_at_floor_same_tid_only_once(self):
         self.enable_at_floor()
         first = await self.run_kind()

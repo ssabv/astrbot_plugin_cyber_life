@@ -10,6 +10,7 @@ from pathlib import Path
 from astrbot.api import logger
 
 from .activity import UNSAFE_COMMENT_WORDS
+from .at_spec import parse_at_user
 from .tieba_actions import TiebaActionError, TiebaSession, positive
 from .tieba_scope import forum_allowed, normalize_forums
 from .util import atomic_write_json, now_tz, read_json, shorten
@@ -218,22 +219,31 @@ class ManualActions:
         return allowed
 
     def at_floor_users(self) -> list[str]:
+        """名单项：昵称 / 昵称|用户名 / 昵称|uid:123 / 昵称|portrait:tb.1.xxx。"""
         raw = self.engine.settings.get("at_floor_users", [])
         if isinstance(raw, str):
             raw = re.split(r"[,，\s]+", raw)
         users: list[str] = []
+        seen: set[str] = set()
         for value in raw or []:
-            name = str(value).strip()
-            if not name or re.search(r"[\s@]", name) or name in users:
+            spec = parse_at_user(value)
+            if spec is None:
+                if str(value or "").strip():
+                    logger.warning("[cyber-life] @楼名单项格式不对，已忽略：%s"
+                                   "（应填 昵称 或 昵称|用户名 或 昵称|uid:数字 或 昵称|portrait:tb.1.xxx）",
+                                   str(value)[:40])
                 continue
-            users.append(name)
+            if spec["key"] in seen:
+                continue
+            seen.add(spec["key"])
+            users.append(spec["raw"])
             if len(users) >= 10:
                 break
         return users
 
     @staticmethod
     def at_floor_body(users: list[str], text: str) -> str:
-        parts = [f"@{name}" for name in users]
+        parts = [f"@{(parse_at_user(name) or {}).get('display', name)}" for name in users]
         text = str(text or "").strip()
         body = " ".join(parts + ([text] if text else []))
         while len(body) > 400 and text:

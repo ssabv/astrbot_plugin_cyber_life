@@ -22,6 +22,7 @@ from typing import Any
 
 from astrbot.api import logger
 
+from .at_spec import parse_at_user
 from .util import atomic_write_json, now_tz, read_json, safe_filename
 from .tieba_scope import forum_allowed, forum_name_from_url, is_post_url
 from .takeover import BrowserTakeovers
@@ -725,7 +726,8 @@ class BrowserManager:
                 # 直接 fill 纯文本只是普通文字，对方收不到提醒。
                 tail = text
                 for user in at_users:
-                    tail = tail.removeprefix(f"@{user} ").removeprefix(f"@{user}")
+                    display = (parse_at_user(user) or {}).get("display", user)
+                    tail = tail.removeprefix(f"@{display} ").removeprefix(f"@{display}")
                 at_mentioned = await self._fill_tieba_editor_with_ats(
                     page, editor, list(at_users), tail.strip())
                 logger.info("[cyber-life] @楼真正艾特成功 %s/%s 人 %s",
@@ -2329,57 +2331,127 @@ class BrowserManager:
             await page.keyboard.insert_text(text)
         await page.wait_for_timeout(450)
 
-    async def _tieba_pick_at_candidate(self, page: Any, name: str) -> bool:
-        """等 @ 下拉出现并点选与名字精确匹配的候选人；选不到返回 False。"""
-        script = """(name) => {
-            const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-            const exact = [];
-            const prefixed = [];
+    async def _tieba_pick_at_candidate(self, page: Any, spec: dict) -> dict:
+        """等 @ 下拉并点选候选。spec 含 display/username/uid/portrait。
+
+        配了身份（用户名/uid/portrait）只点身份命中的候选，绝不回退按昵称
+        点同名的人；纯昵称多个同名时点最上面一个并在结果里报 ambiguous，
+        由调用方记警告。返回 {picked,count,ambiguous,identities,seen}。
+        """
+        script = r"""(spec) => {
+            const norm = (s) => String(s || '').replace(/[\u200b-\u200d\ufeff]/g, '')
+                .replace(/＿/g, '_').replace(/\s+/g, ' ').trim();
+            const name = norm(spec.display);
+            const low = (s) => norm(s).toLowerCase();
+            const rows = new Map();
+            const seen = [];
+            const attrText = (el) => {
+                const out = [];
+                let node = el;
+                for (let i = 0; i < 7 && node; i += 1, node = node.parentElement) {
+                    if (node.attributes) for (const a of node.attributes) out.push(a.name + '=' + a.value);
+                }
+                el.querySelectorAll('*').forEach((d) => {
+                    if (d.attributes) for (const a of d.attributes) out.push(a.name + '=' + a.value);
+                });
+                return out.join(' ');
+            };
+            const identityOf = (attrs) => {
+                const ids = {};
+                const grab = (re, key) => { const m = attrs.match(re); if (m) ids[key] = decodeURIComponent(m[1]); };
+                grab(/(?:user[_-]?id|uid)["'=:\s]+(\d{4,})/i, 'uid');
+                grab(/(?:username|user[_-]?name|\bun\b)["'=:\s]+([^\s"'&<>,}]+)/i, 'username');
+                grab(/(tb\.1\.[A-Za-z0-9_-]+)/, 'portrait');
+                return ids;
+            };
             document.querySelectorAll('[role="option"],li,div,span,a').forEach((el) => {
                 const t = norm(el.innerText);
-                if (!t || t.length > name.length + 20) return;
-                const isExact = t === name || t === '@' + name;
-                const isPrefixed = t.startsWith(name + ' ') || t.startsWith('@' + name + ' ');
-                if (!isExact && !isPrefixed) return;
-                const r = el.getBoundingClientRect();
-                if (r.width < 10 || r.height < 10 || r.height > 90) return;
-                const style = getComputedStyle(el);
-                if (style.display === 'none' || style.visibility === 'hidden') return;
+                if (!t || t.length > name.length + 60) return;
+                const bare = t.startsWith('@') ? t.slice(1) : t;
+                let score = 0;
+                if (bare === name) score = 50;
+                else if (bare.startsWith(name + ' ') || bare.startsWith(name + '（') || bare.startsWith(name + '(')) score = 40;
+                else if (bare.includes(name)) score = 30;
+                else if (spec.username && low(bare).includes(low(spec.username))) score = 30;
+                if (!score) return;
                 if (el.closest('[contenteditable="true"],textarea')) return;
-                let node = el;
-                let inDropdown = false;
-                for (let i = 0; i < 6 && node; i += 1, node = node.parentElement) {
+                // 爬到候选行根：带头像或 role/li 的祖先，高度别太夸张。
+                let row = el;
+                for (let i = 0; i < 5 && row.parentElement; i += 1) {
+                    const parent = row.parentElement;
+                    const pr = parent.getBoundingClientRect();
+                    if (pr.height > 140 || pr.width < 60) break;
+                    row = parent;
+                    if (row.tagName === 'LI' || row.getAttribute('role') === 'option') break;
+                    if (row.querySelector('img') && norm(row.innerText).length <= name.length + 60) break;
+                }
+                const r = row.getBoundingClientRect();
+                if (r.width < 40 || r.height < 12 || r.height > 140) return;
+                if (r.bottom < 0 || r.top > innerHeight) return;
+                const style = getComputedStyle(row);
+                if (style.display === 'none' || style.visibility === 'hidden') return;
+                // 必须是下拉浮层，不能点到帖子正文里的作者名。
+                let node = row, overlay = false;
+                for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
                     const tag = ((node.className || '') + ' ' + (node.id || '') + ' ' +
                         ((node.getAttribute && node.getAttribute('role')) || '')).toLowerCase();
-                    if (/at[-_ ]?(list|user|mention|suggest)|mention|suggest|dropdown|popover|listbox|menu/.test(tag)) {
-                        inDropdown = true;
-                        break;
-                    }
+                    const pos = getComputedStyle(node).position;
+                    if (/at[-_ ]?(list|user|mention|suggest|panel|box)|mention|suggest|dropdown|popover|listbox|autocomplete|candidate|contact|selector|popup|layer|menu/.test(tag)
+                        || pos === 'fixed' || pos === 'absolute') { overlay = true; break; }
                 }
-                if (!inDropdown) return;
-                (isExact ? exact : prefixed).push({el, area: r.width * r.height});
+                if (!overlay) return;
+                const attrs = attrText(row);
+                const ids = identityOf(attrs);
+                let identityHit = false;
+                if (spec.uid && ids.uid === String(spec.uid)) identityHit = true;
+                if (spec.portrait && ids.portrait === spec.portrait) identityHit = true;
+                if (spec.username && ((ids.username && low(ids.username) === low(spec.username))
+                    || low(attrs).includes('un=' + low(spec.username))
+                    || low(attrs).includes('username=' + low(spec.username)))) identityHit = true;
+                const hasIdentity = Boolean(spec.uid || spec.portrait || spec.username);
+                if (hasIdentity && !identityHit) {
+                    seen.push(t.slice(0, 40) + ' [' + JSON.stringify(ids) + ']');
+                    return;
+                }
+                if (identityHit) score = 100;
+                const key = ids.uid || ids.portrait || ids.username
+                    || (Math.round(r.top) + ':' + t + ':' + ((row.querySelector('img') || {}).src || ''));
+                const prev = rows.get(key);
+                if (!prev || score > prev.score) {
+                    rows.set(key, {el: row, score, top: r.top, left: r.left, ids, text: t.slice(0, 40)});
+                }
             });
-            const pool = exact.length ? exact : prefixed;
-            if (!pool.length) return false;
-            pool.sort((a, b) => a.area - b.area);
+            const pool = [...rows.values()].sort((a, b) => b.score - a.score || a.top - b.top || a.left - b.left);
+            if (!pool.length) return {picked: false, count: 0, ambiguous: 0,
+                identities: [], seen: [...new Set(seen)].slice(0, 6)};
+            const topScore = pool[0].score;
+            const same = pool.filter((c) => c.score === topScore);
             pool[0].el.click();
-            return true;
+            return {picked: true, count: pool.length, ambiguous: same.length,
+                identities: same.map((c) => c.ids), seen: []};
         }"""
-        for _ in range(10):
+        last = {"picked": False, "count": 0, "ambiguous": 0, "identities": [], "seen": []}
+        for attempt in range(16):
             try:
-                if await page.evaluate(script, name):
-                    return True
-            except Exception:  # noqa: BLE001
-                return False
-            await page.wait_for_timeout(350)
-        return False
+                result = await page.evaluate(script, spec)
+                if isinstance(result, dict):
+                    last = result
+                    if result.get("picked"):
+                        return result
+            except Exception as exc:  # noqa: BLE001
+                if attempt in (0, 15):
+                    logger.warning("[cyber-life] @%s 候选检查异常（继续等）error_type=%s",
+                                   spec.get("display", ""), type(exc).__name__)
+            await page.wait_for_timeout(400)
+        return last
 
     async def _fill_tieba_editor_with_ats(
         self, page: Any, editor: Any, users: list[str], tail: str
     ) -> list[str]:
         """逐字输入 @名字并点选下拉候选，生成真正的 @ 节点。
 
-        返回真正艾特成功的名字；选不到候选的保留纯文本并记日志。
+        名单项可带精确身份（昵称|用户名 / 昵称|uid:123 / 昵称|portrait:…）。
+        第一次查询没选到时换查询词重试（用户名、下划线前段），最后降级纯文本。
         """
         await editor.click(timeout=5000)
         await page.wait_for_timeout(250)
@@ -2389,20 +2461,60 @@ class BrowserManager:
         except Exception:  # noqa: BLE001
             pass
         mentioned: list[str] = []
-        for name in users:
-            await page.keyboard.type(f"@{name}", delay=70)
-            await page.wait_for_timeout(500)
-            if await self._tieba_pick_at_candidate(page, name):
+        for raw in users:
+            spec = parse_at_user(raw) or {"display": str(raw), "username": "", "uid": "", "portrait": ""}
+            name = spec["display"]
+            queries = [name]
+            if spec.get("username") and spec["username"] != name:
+                queries.append(spec["username"])
+            prefix = re.split(r"[_\-]", name)[0]
+            if len(prefix) >= 2 and prefix != name:
+                queries.append(prefix)
+            if len(name) > 3:
+                queries.append(name[:2])
+            queries = list(dict.fromkeys(queries))
+            picked = False
+            typed = ""
+            for query in queries:
+                if typed:
+                    for _ in range(len(typed) + 1):
+                        await page.keyboard.press("Backspace")
+                    await page.wait_for_timeout(200)
+                await page.keyboard.type("@", delay=80)
+                await page.wait_for_timeout(350)
+                await page.keyboard.type(query, delay=110)
+                typed = query
+                await page.wait_for_timeout(600)
+                result = await self._tieba_pick_at_candidate(page, spec)
+                if isinstance(result, bool):  # 旧 mock 兼容
+                    result = {"picked": result, "ambiguous": 1, "identities": [], "seen": []}
+                if result.get("picked"):
+                    picked = True
+                    if int(result.get("ambiguous") or 1) > 1:
+                        logger.warning(
+                            "[cyber-life] @%s 有 %s 个同名候选，已选最上面一个，可能艾错人；"
+                            "请把名单改成精确格式 昵称|用户名 或 昵称|uid:数字 或 昵称|portrait:tb.1.xxx"
+                            "（候选身份 %s）", name, result.get("ambiguous"),
+                            result.get("identities"))
+                    break
+                if result.get("seen"):
+                    logger.info("[cyber-life] @%s 下拉里有同名但身份对不上：%s",
+                                name, result.get("seen"))
+            if picked:
                 mentioned.append(name)
                 await page.wait_for_timeout(350)
-                # 点选后编辑器通常自带空格；没有就补一个，保证下一个 @ 能触发下拉。
                 try:
                     await page.keyboard.type(" ")
                 except Exception:  # noqa: BLE001
                     pass
             else:
-                logger.warning("[cyber-life] @%s 没找到下拉候选，降级为纯文本（对方可能收不到提醒）", name)
-                await page.keyboard.type(" ")
+                # 清掉查询残留，恢复成纯文本 @昵称。
+                for _ in range(len(typed) + 1):
+                    await page.keyboard.press("Backspace")
+                await page.keyboard.type(f"@{name} ", delay=40)
+                logger.warning("[cyber-life] @%s 没找到下拉候选，降级为纯文本（对方可能收不到提醒）；"
+                               "同名/搜不到时名单可填精确格式 昵称|用户名 或 昵称|uid:数字 或 昵称|portrait:tb.1.xxx",
+                               name)
             await page.wait_for_timeout(300)
         if tail:
             await page.keyboard.type(tail, delay=25)

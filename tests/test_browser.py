@@ -52,16 +52,24 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             evaluate=AsyncMock(side_effect=[True, False]),
         )
         editor = types.SimpleNamespace(click=AsyncMock())
+        miss = {"picked": False, "ambiguous": 0, "identities": [], "seen": []}
+        hit = {"picked": True, "ambiguous": 2, "identities": [{"uid": "1"}, {"uid": "2"}], "seen": []}
         with patch.object(self.manager, "_tieba_pick_at_candidate",
-                          new=AsyncMock(side_effect=[True, False])) as pick:
+                          new=AsyncMock(side_effect=[hit, miss, miss, miss, miss])) as pick:
             mentioned = await self.manager._fill_tieba_editor_with_ats(
-                page, editor, ["用户甲", "用户乙"], "你们怎么看")
+                page, editor, ["用户甲", "DSH_静心|dsh_user"], "你们怎么看")
         self.assertEqual(mentioned, ["用户甲"])
         typed = [call.args[0] for call in page.keyboard.type.await_args_list]
-        self.assertIn("@用户甲", typed)
-        self.assertIn("@用户乙", typed)
+        self.assertIn("用户甲", typed)
+        # DSH_静心 全名没选到后换用户名、再换下划线前段重试，最后降级纯文本
+        self.assertIn("DSH_静心", typed)
+        self.assertIn("dsh_user", typed)
+        self.assertIn("DSH", typed)
+        self.assertIn("@DSH_静心 ", typed)
         self.assertIn("你们怎么看", typed)
-        self.assertEqual(pick.await_count, 2)
+        self.assertEqual(pick.await_count, 5)
+        spec = pick.await_args_list[1].args[1]
+        self.assertEqual(spec["username"], "dsh_user")
 
     def test_existing_plugin_cache_survives_playwright_version_change(self):
         cache = self.root / "astrbot_plugin_qzone_tools/browsers"
