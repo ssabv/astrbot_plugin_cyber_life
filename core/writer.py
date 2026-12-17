@@ -194,8 +194,13 @@ def render_material(material: dict, kind: str = "comment") -> str:
     if focused:
         # 旧版 reply 的 author 存的是评论者，不能当作主帖作者。
         owner = material.get("post_author") or (material.get("author") if not reply else "")
+        content = _flat(material.get("content"))
+        # 正文开头艾特作者自己的片段不喂模型，免得误以为作者在艾特自己。
+        owner_name = _flat(owner).split("（")[0].strip()
+        if owner_name and content.startswith("@" + owner_name):
+            content = content[len(owner_name) + 1:].lstrip()
         post = [("标题", material.get("title")), ("帖子作者", owner),
-                ("帖子正文", material.get("content")), ("帖子图片的内容", material.get("image_summary"))]
+                ("帖子正文", content), ("帖子图片的内容", material.get("image_summary"))]
         if any(_flat(value) for _, value in post):
             lines.append("【主帖背景】" if reply else "【本次要评论的主帖】")
             lines.extend(f"{label}：{_flat(value)}" for label, value in post if _flat(value))

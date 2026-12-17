@@ -109,6 +109,20 @@ def text_content(value):
                    if isinstance(item, dict) and str(item.get("type", 0)) in {"0", "4"})[:12000]
 
 
+def strip_self_at(text: str, author: str) -> str:
+    """去掉正文开头艾特作者自己的片段。
+
+    接口正文的 type=4 是 @ 片段，拼进正文后每帖开头都多一个
+    「@作者昵称」，喂给模型会误以为作者在艾特自己。只剥开头
+    与作者同名的那一个，正文中间真艾特别人不动。
+    """
+    text = str(text or "")
+    author = str(author or "").strip()
+    if author and text.startswith("@" + author):
+        return text[len(author) + 1:].lstrip()
+    return text
+
+
 def public_image_url(value: str) -> str:
     value = str(value or "")
     if value.startswith("//"):
@@ -383,11 +397,13 @@ def parse_floor_comments(payload: bytes, *, limit: int = 8) -> list[dict]:
                     image_parts.append(candidate)
             if len(image_parts) >= 3:
                 break
+        author_name = string(author, 4) or string(author, 3)
         rows.append({"pid": pid, "floor": str(integer(item, 6)),
                      "author_id": str(integer(author, 2) or integer(item, 4)),
-                     "author": string(author, 4) or string(author, 3),
+                     "author": author_name,
                      "portrait": string(author, 5),
-                     "content": "".join(text_parts)[:12000], "images": image_parts})
+                     "content": strip_self_at("".join(text_parts)[:12000], author_name),
+                     "images": image_parts})
         if len(rows) >= max(1, min(limit, 20)):
             break
     return rows
@@ -616,18 +632,21 @@ class TiebaSession:
             if not isinstance(user, dict):
                 user = {}
             post_images = image_urls(row.get("content"))
+            author = str(user.get("name_show") or user.get("name") or "")
             posts.append({"pid": str(row.get("id") or row.get("pid") or ""), "floor": str(row.get("floor") or ""),
                           "author_id": str(user.get("id") or row.get("author_id") or ""),
-                          "author": str(user.get("name_show") or user.get("name") or ""),
-                          "content": text_content(row.get("content")), "images": post_images})
+                          "author": author,
+                          "content": strip_self_at(text_content(row.get("content")), author),
+                          "images": post_images})
         origin = thread.get("origin_thread_info") or {}
         main = next((row for row in posts if row["floor"] == "1"), {})
-        body = text_content(origin.get("content")) or main.get("content", "")
+        body = strip_self_at(text_content(origin.get("content")) or main.get("content", ""),
+                             main.get("author", ""))
         images = image_urls(origin.get("content")) + image_urls(origin.get("media")) + main.get("images", [])
         images = list(dict.fromkeys(url for url in images if url))
         images = images[:6]
         return {"tid": tid, "title": str(thread.get("title") or origin.get("title") or ""),
-                "body": text_content(origin.get("content")) or main.get("content", ""),
+                "body": body,
                 "images": images,
                 "forum": str(thread.get("forum_name") or thread.get("fname") or forum.get("name") or ""),
                 "fid": str(thread.get("fid") or thread.get("forum_id") or forum.get("id") or ""),

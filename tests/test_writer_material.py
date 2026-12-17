@@ -87,6 +87,22 @@ class MaterialRenderTests(unittest.TestCase):
         }, "reply")
         self.assertNotIn("未经核实", text)
 
+    def test_self_at_prefix_is_stripped_from_post_body(self):
+        text = render_material({
+            "platform": "tieba", "title": "标题", "post_author": "DSH静心",
+            "content": "@DSH静心 你已经不配当吧主了，怕的连名字都改了。你这个懦夫",
+        }, "comment")
+        self.assertIn("帖子作者：DSH静心", text)
+        self.assertIn("帖子正文：你已经不配当吧主了", text)
+        self.assertNotIn("@DSH静心", text)
+
+    def test_at_other_person_is_kept(self):
+        text = render_material({
+            "platform": "tieba", "title": "标题", "post_author": "吧友A",
+            "content": "@DSH静心 你已经不配当吧主了",
+        }, "comment")
+        self.assertIn("帖子正文：@DSH静心 你已经不配当吧主了", text)
+
     def test_empty_material(self):
         self.assertEqual(render_material({}), "（本轮没有提供内容）")
 
